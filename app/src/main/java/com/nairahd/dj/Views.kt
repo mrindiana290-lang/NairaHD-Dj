@@ -145,7 +145,18 @@ class Jog(c: Context, private val d: Int, private val color: Int) : View(c) {
 /** Six seconds around the playhead with beat lines; matched tempos give matched spacing. */
 class Scroll(c: Context, private val d: Int, private val color: Int) : View(c) {
     var peaks = FloatArray(0)
+    var onDrag: () -> Unit = {}
+    private var lastX = 0f
     private val p = brush()
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) grab()
+        else if (e.actionMasked == MotionEvent.ACTION_MOVE && peaks.isNotEmpty() && e.x != lastX) {
+            onDrag()
+            Native.set(d, 27, (lastX - e.x) / width * 6f * Native.rate(d))
+        }
+        lastX = e.x
+        return true
+    }
     override fun onDraw(c: Canvas) {
         c.drawColor(0xFF141418.toInt())
         postInvalidateDelayed(16)

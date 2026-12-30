@@ -3,7 +3,7 @@ android {
   namespace "com.nairahd.dj"
   compileSdk 34
   defaultConfig {
-    applicationId "com.nairahd.dj"; minSdk 26; targetSdk 34; versionCode 7; versionName "0.7.0"
+    applicationId "com.nairahd.dj"; minSdk 26; targetSdk 34; versionCode 8; versionName "0.8.0"
     externalNativeBuild { cmake { arguments "-DANDROID_STL=c++_shared" } }
   }
   buildFeatures { prefab true }

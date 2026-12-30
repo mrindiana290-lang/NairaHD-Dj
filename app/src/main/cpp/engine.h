@@ -13,11 +13,12 @@ struct Track { std::vector<int16_t> pcm; int sr = 48000; double bpm = 0, first =
 
 // Fourier tempogram over the onset envelope (first 120 s), 85-175 BPM.
 inline void analyse(Track& t) {
-  const int hop = 512; size_t n = std::min(t.frames(), (size_t)t.sr * 120) / hop;
-  std::vector<float> o(n); float prev = 0;
-  for (size_t i = 0; i < n; i++) { float e = 0;
-    for (int k = 0; k < hop; k++) { float s = t.pcm[(i*hop+k)*2] / 32768.f; e += s*s; }
-    e = std::sqrt(e / hop); o[i] = std::max(0.f, e - prev); prev = e; }
+  const int hop = 256; size_t n = std::min(t.frames(), (size_t)t.sr * 120) / hop;
+  std::vector<float> o(n); float lp = 0, pl = 0, ph = 0;
+  for (size_t i = 0; i < n; i++) { float el = 0, eh = 0;
+    for (int k = 0; k < hop; k++) { float s = t.pcm[(i*hop+k)*2] / 32768.f; lp += 0.02f*(s - lp); el += lp*lp; eh += (s-lp)*(s-lp); }
+    float l = std::log(1 + 1000*el/hop), h = std::log(1 + 1000*eh/hop);
+    o[i] = 1.5f*std::max(0.f, l - pl) + std::max(0.f, h - ph); pl = l; ph = h; }
   double best = 0;
   for (int pass = 0; pass < 2; pass++) {
   double from = pass ? t.bpm - 0.2 : 85, to = pass ? t.bpm + 0.2 : 175, inc = pass ? 0.005 : 0.2;
@@ -43,7 +44,7 @@ struct Deck {
   std::atomic<float> rate{1}, vol{1}, low{1}, mid{1}, high{1}, filter{0}; // filter: -1 LP .. +1 HP
   std::atomic<double> pos{0}, seek{-1}, loopA{-1}, loopB{-1};
   std::atomic<float> echo{0}, bend{0};
-  std::atomic<bool> keylock{false}, held{false};
+  std::atomic<bool> keylock{true}, held{false};
   std::atomic<double> scratch{0};
   Fx fx; std::atomic<int> fxType{0}; std::atomic<float> fxAmt{0.5f}, roll{0};
   std::atomic<bool> spin{false}, glide{false}; bool aligned = false;
@@ -57,10 +58,12 @@ struct Deck {
     float a = track.pcm[(n ? n-1 : 0)*2+c], b = track.pcm[n*2+c], d = track.pcm[n*2+2+c], e = track.pcm[n*2+4+c], f = (float)(q-n);
     return (b + 0.5f*f*(d - a + f*(2*a - 5*b + 4*d - e + f*(3*(b - d) + e - a)))) / 32768.f; }
   double soft = 0; bool wasTouch = false;
+  std::atomic<int> pattern{0}; std::atomic<double> shift{0}; // tempo scratch; waveform drag (seconds)
+  double st = 0, anchor = 0; int wasSc = 0; float gs = 1;
   // Start of the next grain: the offset near p that best continues from 'from'.
   double match(double from, double p, double base) const {
     double best = -1e30, at = p;
-    for (int o = -384; o <= 384; o += 4) { double s = 0;
+    for (int o = -512; o <= 512; o += 4) { double s = 0;
       for (int i = 0; i < 512; i += 4) s += read(from + i*base, 0) * read(p + o + i*base, 0);
       if (s > best) { best = s; at = p + o; } }
     return at; }
@@ -72,7 +75,7 @@ struct Deck {
     loopB = a + beats*len; loopA = a; }
   float lp[2]{}, hp[2]{}, ic1[2]{}, ic2[2]{}, g[4]{0,1,1,1};
 
-  void load(Track&& t) { std::lock_guard<std::mutex> l(lock); playing = false; track = std::move(t); pos = 0; seek = -1; loopA = -1; mark = -1; rolling = false; spin = false; spinV = 0; fx.clear(); std::fill(delay.begin(), delay.end(), 0.f); }
+  void load(Track&& t) { std::lock_guard<std::mutex> l(lock); playing = false; track = std::move(t); pos = 0; seek = -1; loopA = -1; mark = -1; rolling = false; spin = false; spinV = 0; pattern = 0; wasSc = 0; shift = 0; fx.clear(); std::fill(delay.begin(), delay.end(), 0.f); }
   double beatLen() const { return track.bpm > 0 ? 60.0*track.sr/track.bpm : 0; }
 
   // Adds into out. Never blocks or allocates.
@@ -83,7 +86,7 @@ struct Deck {
     if (glide) { float r = rate, m = 0.01f*frames/outSr; rate = r + std::clamp(1 - r, -m, m); if (std::fabs(1 - r) <= m) glide = false; }
     bool on = playing; double base = (double)track.sr / outSr; float bn = bend; bool touch = held;
     double step = (rate + bn) * base; bend = bn * std::exp(-frames/(0.15f*outSr));
-    float target[4] = { (on || touch) ? vol*xgain : 0.f, low, mid, high };
+    float target[4] = { (on || touch || pattern) ? vol*xgain : 0.f, low, mid, high };
     float aL = 1 - std::exp(-2*PI*250/outSr), aH = 1 - std::exp(-2*PI*2500/outSr);
     float f = filter, hz = f < 0 ? 20000*std::pow(0.006f, -f) : 20*std::pow(250.f, f);
     float k = 1.0f, gg = std::tan(PI*std::min(hz, outSr*0.45f)/outSr);
@@ -92,6 +95,11 @@ struct Deck {
     // Echo: 3/4 beat of the playing tempo, 375 ms if unknown.
     double sec = track.bpm > 0 ? 45.0/(track.bpm*rate) : 0.375;
     size_t d = std::min((size_t)(sec*outSr), delay.size()/2 - 1), ring = delay.size()/2;
+    p = std::max(0.0, p + shift.exchange(0)*track.sr);
+    int sc = pattern; double bl = beatLen() > 0 ? beatLen() : track.sr*0.5;
+    if (sc && !wasSc) { anchor = p; st = 0; }
+    if (!sc && wasSc) p = anchor + st*bl; // carry on where the song would be
+    wasSc = sc; touch = touch || sc;
     float wet = echo, amt = fxAmt, rb = roll;
     fx.type = fxType; fx.sr = outSr; fx.beat = track.bpm > 0 ? 60.0/(track.bpm*rate) : 0.5;
     for (int i = 0; i < frames; i++) {
@@ -99,9 +107,15 @@ struct Deck {
       bool live = on || touch || g[0] >= 0.0001f;
       if (live) tail = outSr*4; else if (tail <= 0) break; else tail--;
       float hush = 1;
-      if (touch) { double a = 1/(0.012*outSr); if (!wasTouch) soft = p;
+      if (held) { double a = 1/(0.012*outSr); if (!wasTouch) soft = p;
         soft += (scratch - soft)*a; step = std::clamp((soft - p)*a, -8.0, 8.0); hush = std::min(1.0, std::fabs(step)*10); }
-      wasTouch = touch;
+      wasTouch = held;
+      if (sc) { const double tau = 2*PI; st += rate*base/bl; double off = 0, half = st*2 - std::floor(st*2); float gate = 1;
+        if (sc == 1) off = 0.25*(1 - std::cos(tau*2*st))/2;                       // baby
+        else if (sc == 2) { off = 0.2*std::min(half*2, 1.0); gate = half < 0.5; } // stab
+        else if (sc == 3) { off = 0.15*(1 - std::cos(tau*4*st))/2; gate = std::fabs(std::sin(tau*4*st)) > 0.5; } // chirp
+        else { off = st; gate = st*8 - std::floor(st*8) < 0.5; }                  // transform
+        p = std::max(0.0, anchor + off*bl); step = 0; gs += (gate - gs)*0.02f; hush = gs; }
       if (!touch && la >= 0 && p >= lb) p = la + std::fmod(p - la, lb - la);
       // Beat roll: repeat a slice, then resume where the track would have been.
       double rl = rb*beatLen();
@@ -116,7 +130,7 @@ struct Deck {
         if (spinV > -0.2f) { playing = on = false; spin = false; spinV = 0; }
       }
       size_t n = (size_t)p; if (n + 1 >= track.frames()) { playing = on = false; g[0] = 0; p = 0; pos = 0; return; }
-      bool kl = keylock && on && !touch && !spin;
+      bool kl = keylock && on && !touch && !spin && std::fabs(rate + bn - 1) > 0.002f;
       if (kl) {
         if (!engaged) { cur = p; gk = 0; engaged = true; }
         if (gk == 0) { prev = cur; cur = match(prev, p, base); }
@@ -136,7 +150,7 @@ struct Deck {
         out[i*2+c] += dry + e;
       }
       w = (w + 1) % ring; fx.tick();
-      if (kl) { cur += base; prev += base; gk = (gk + 1) % 1024; }
+      if (kl) { cur += base; prev += base; gk = (gk + 1) % 2048; }
       if (live) p = std::max(0.0, p + step);
     }
     pos = p;

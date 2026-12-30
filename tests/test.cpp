@@ -37,5 +37,11 @@ int main() {
     double lo = 9, hi = -9, t = 500000; for (int i = 0; i < 3000; i++) { if (i % 50 == 0) d.scratch = (t += 800); double a = d.pos; e.render(o.data(), 16, 48000); double v = (d.pos - a)/16; if (i > 1500) { lo = std::min(lo, v); hi = std::max(hi, v); } }
     printf("scratch speed at 1x stays %.2f to %.2f\n", lo, hi); d.held = false;
     d.seek = d.track.frames() - 100; d.playing = true; run(1); printf("end of track: pos %.0f, playing %d\n", d.pos.load(), (int)d.playing); }
+  { Engine s; for (int i = 0; i < 2; i++) s.deck[i].load(clicks(126, 0.2)); std::vector<float> o(960); auto go = [&](int c) { while (c--) s.render(o.data(), 480, 48000); };
+    s.deck[0].playing = true; go(337); s.deck[1].sync = true; s.deck[1].playing = true; go(500);
+    double beat = s.deck[0].beatLen(), gap = std::remainder(s.deck[0].pos - s.deck[1].pos, beat);
+    printf("same song synced: gap %.2f samples\n", gap);
+    double a = s.deck[0].pos; s.deck[0].pattern = 1; go(100); s.deck[0].pattern = 0; go(100);
+    printf("scratch pad slip error: %.0f samples\n", s.deck[0].pos - a - 96000.0); }
   printf("low kill at 60 Hz: %.1f dB\n", 20*std::log10(tone(60,0)/tone(60,1)));
 }

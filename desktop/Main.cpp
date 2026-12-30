@@ -21,6 +21,7 @@ struct DeckView : j::Component, j::FileDragAndDropTarget, j::Timer {
         addAndMakeVisible(title); addAndMakeVisible(info);
         add(play, [this] { togglePlay(); }); add(cue, [this] { pressCue(); }); add(sync, [this] { toggleSync(); });
         add(lock, [this] { d.keylock = !d.keylock; lock.setToggleState(d.keylock, j::dontSendNotification); });
+        lock.setToggleState(true, j::dontSendNotification);
         add(set1, [this] { const std::lock_guard<std::mutex> l(d.lock); d.track.down = d.pos.load(); });
         add(exitLoop, [this] { d.loop(0); });
         for (int i = 0; i < 4; i++) {

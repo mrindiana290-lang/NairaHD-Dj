@@ -32,6 +32,7 @@ FN(void, set)(JNIEnv*, jobject, jint d, jint p, jfloat v) {
     case 3: k.low = v; break; case 4: k.mid = v; break; case 5: k.high = v; break; case 6: k.filter = v; break;
     case 7: k.sync = v > 0; k.aligned = false; if (v > 0) engine.deck[1-d].sync = false; break;
     case 26: { std::lock_guard<std::mutex> l(k.lock); k.track.first += (double)v*k.track.sr; k.track.down += (double)v*k.track.sr; } break;
+    case 27: k.shift = k.shift + v; break; case 28: k.pattern = (int)v; break;
     case 23: k.sync = false; k.glide = true; break; case 24: k.sync = false; k.glide = false; k.rate = 1; break;
     case 25: { std::lock_guard<std::mutex> l(k.lock); if (k.beatLen() > 0) k.track.down = k.pos; } break; case 8: k.seek = v; break; case 9: engine.xfade = v; break; case 10: k.loop(v); break; case 11: k.echo = v; break;
     case 12: k.keylock = v > 0; break; case 13: k.bend = v; break;
@@ -56,3 +57,4 @@ FN(void, unload)(JNIEnv*, jobject, jint d) { engine.deck[d].load(Track()); }
 FN(jdoubleArray, grid)(JNIEnv* env, jobject, jint d) { Track& t = engine.deck[d].track;
   double v[3] = { t.bpm, t.down/t.sr, (double)t.frames()/t.sr };
   jdoubleArray a = env->NewDoubleArray(3); env->SetDoubleArrayRegion(a, 0, 3, v); return a; }
+FN(void, copy)(JNIEnv*, jobject, jint from, jint to) { Track t = engine.deck[from].track; engine.deck[to].load(std::move(t)); }

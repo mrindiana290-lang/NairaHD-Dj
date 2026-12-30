@@ -31,6 +31,7 @@ object Native {
     external fun length(d: Int): Double
     external fun seconds(d: Int): Double
     external fun unload(d: Int)
+    external fun copy(from: Int, to: Int)
     external fun grid(d: Int): DoubleArray
 }
 
@@ -39,6 +40,7 @@ class MainActivity : Activity() {
     private val bpms = arrayOfNulls<TextView>(2)
     private val waves = arrayOfNulls<Wave>(2)
     private val scrolls = arrayOfNulls<Scroll>(2)
+    private val loaded = arrayOfNulls<Triple<String, FloatArray, FloatArray>>(2)
     private val jobs = List(2) { java.util.concurrent.Executors.newSingleThreadExecutor() }
     private val latest = java.util.concurrent.atomic.AtomicIntegerArray(2)
     private val pitches = arrayOfNulls<Fader>(2)
@@ -48,7 +50,7 @@ class MainActivity : Activity() {
     private val bpm = DoubleArray(2)
     private val synced = BooleanArray(2)
     private val cue = FloatArray(2)
-    private val hot = Array(2) { FloatArray(4) { -1f } }
+    private val hot = Array(2) { FloatArray(8) { -1f } }
     private val accent = intArrayOf(0xFF00C8FF.toInt(), 0xFFFF9600.toInt())
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
 
@@ -80,6 +82,7 @@ class MainActivity : Activity() {
         root.addView(deck(1), tall(0, 1f))
         val screen = column().apply { setBackgroundColor(0xFF0B0B0D.toInt()) }
         for (d in 0..1) scrolls[d] = Scroll(this, d, accent[d]).also {
+            it.onDrag = { if (synced[d]) { synced[d] = false; Native.set(d, 7, 0f) } }
             screen.addView(it, wide(dp(34)).apply { bottomMargin = dp(1) }) }
         screen.addView(root, wide(0, 1f))
         setContentView(screen)
@@ -108,6 +111,15 @@ class MainActivity : Activity() {
         handler.postDelayed({ tick() }, 100)
     }
 
+    private fun holdPad(s: String, d: Int, id: Int, value: Float) = pad(s) {}.apply {
+        setOnTouchListener { v, e ->
+            val a = e.actionMasked
+            if (a == android.view.MotionEvent.ACTION_DOWN) { Native.set(d, id, value); v.alpha = 0.5f }
+            if (a == android.view.MotionEvent.ACTION_UP || a == android.view.MotionEvent.ACTION_CANCEL) { Native.set(d, id, 0f); v.alpha = 1f }
+            true
+        }
+    }
+
     private fun deck(d: Int): LinearLayout {
         val root = column()
         val head = line()
@@ -127,9 +139,18 @@ class MainActivity : Activity() {
         side.addView(pitches[d], wide(0, 1f))
         side.addView(pad("RESET") { synced[d] = false; Native.set(d, 24, 0f) }, wide(dp(24)))
         side.addView(pad("GLIDE") { synced[d] = false; Native.set(d, 23, 0f) }, wide(dp(24)).apply { topMargin = dp(3) })
-        if (d == 0) middle.addView(side, tall(dp(42)))
-        middle.addView(jog, tall(0, 1f))
-        if (d == 1) middle.addView(side, tall(dp(42)))
+        val area = column()
+        area.addView(jog, wide(0, 1f))
+        val under = line()
+        under.addView(holdPad("ROLL", d, 18, 0.5f), tall(0, 1f))
+        under.addView(View(this), tall(0, 1f))
+        under.addView(pad("SPIN") { Native.set(d, 19, 1f) }, tall(0, 1f))
+        area.addView(under, wide(dp(26)))
+        val scratches = column()
+        listOf("BABY", "STAB", "CHIRP", "TRANS").forEachIndexed { i, n ->
+            scratches.addView(holdPad(n, d, 28, i + 1f), wide(0, 1f).apply { topMargin = dp(2) }) }
+        val parts = listOf(side to tall(dp(36)), area to tall(0, 1f), scratches to tall(dp(42)))
+        for ((v, size) in if (d == 0) parts else parts.reversed()) middle.addView(v, size)
         root.addView(middle, wide(0, 1f))
 
         val cueButton = pad("CUE") {
@@ -144,10 +165,6 @@ class MainActivity : Activity() {
             buttons.addView(b, tall(0, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
         root.addView(buttons, wide(dp(44)))
         val extras = line()
-        extras.addView(pad("VINYL") { b -> jog.vinyl = !jog.vinyl; b.text = if (jog.vinyl) "VINYL" else "CDJ" }, tall(0, 1f))
-        var locked = false
-        extras.addView(pad("KEY LOCK") { b -> locked = !locked; Native.set(d, 12, if (locked) 1f else 0f)
-            b.background = shape(if (locked) accent[d] else 0xFF2A2A30.toInt()) }, tall(0, 1f))
         extras.addView(pad("◀ GRID") { Native.set(d, 26, -0.01f) }, tall(0, 1f))
         extras.addView(pad("SET 1") { Native.set(d, 25, 0f) }, tall(0, 1f))
         extras.addView(pad("GRID ▶") { Native.set(d, 26, 0.01f) }, tall(0, 1f))
@@ -193,9 +210,9 @@ class MainActivity : Activity() {
     }
 
     private fun cues(d: Int, p: LinearLayout) {
-        for (i in 0..3) row(p, listOf(pad("CUE ${i + 1}") {
+        for (r in 0..3) row(p, listOf(r * 2, r * 2 + 1).map { i -> pad("CUE ${i + 1}") {
             if (hot[d][i] < 0) hot[d][i] = Native.position(d).toFloat() else Native.set(d, 8, hot[d][i])
-        }.apply { setOnLongClickListener { hot[d][i] = -1f; true } }))
+        }.apply { setOnLongClickListener { hot[d][i] = -1f; true } } })
     }
 
     private fun loops(d: Int, p: LinearLayout) {
@@ -219,10 +236,6 @@ class MainActivity : Activity() {
         for (i in 0..2) row(p, listOf(pads[i * 2], pads[i * 2 + 1]))
         row(p, listOf(Knob(this, "AMOUNT", 0.5f, accent[d]) { Native.set(d, 17, it) },
             Knob(this, "ECHO", 0f, accent[d]) { Native.set(d, 11, it * 0.8f) }), 1.6f)
-        row(p, listOf(pad("ROLL") {}.apply { setOnTouchListener { _, e ->
-            if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) Native.set(d, 18, 0.5f)
-            if (e.actionMasked == android.view.MotionEvent.ACTION_UP || e.actionMasked == android.view.MotionEvent.ACTION_CANCEL) Native.set(d, 18, 0f)
-            false } }, pad("SPIN") { Native.set(d, 19, 1f) }))
     }
 
     private fun delayDialog() {
@@ -275,6 +288,13 @@ class MainActivity : Activity() {
         waves[d]?.peaks = FloatArray(0); waves[d]?.length = 0.0; scrolls[d]?.peaks = FloatArray(0)
         titles[d]?.text = name.ifEmpty {
             contentResolver.query(uri, arrayOf("_display_name"), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "Track" }
+        loaded[d] = null
+        val twin = loaded[1 - d]
+        if (twin != null && twin.first == uri.toString() && !loading[1 - d]) {
+            Native.copy(1 - d, d); loading[d] = false; loaded[d] = twin; bpm[d] = bpm[1 - d]
+            waves[d]?.peaks = twin.second; waves[d]?.length = Native.length(d); scrolls[d]?.peaks = twin.third
+            return
+        }
         bpms[d]?.text = "…"
         jobs[d].execute {
             if (token != latest.get(d)) return@execute
@@ -285,7 +305,7 @@ class MainActivity : Activity() {
                 getSharedPreferences("bpm", MODE_PRIVATE).edit().putFloat(uri.toString(), found.toFloat()).apply()
                 runOnUiThread {
                     if (token == latest.get(d)) {
-                        loading[d] = false; bpm[d] = found
+                        loading[d] = false; bpm[d] = found; loaded[d] = Triple(uri.toString(), peaks, detail)
                         waves[d]?.peaks = peaks; waves[d]?.length = Native.length(d); scrolls[d]?.peaks = detail
                     }
                 }
