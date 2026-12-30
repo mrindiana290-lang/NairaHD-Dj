@@ -7,6 +7,7 @@ import android.media.*
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
+import android.view.Gravity
 import android.widget.*
 import java.nio.ByteOrder
 import kotlin.concurrent.thread
@@ -31,190 +32,190 @@ object Native {
     external fun seconds(d: Int): Double
 }
 
-class Wave(context: android.content.Context, private val d: Int, color: Int) : android.view.View(context) {
-    var peaks = FloatArray(0)
-    var length = 0.0
-    private val paint = android.graphics.Paint().apply { this.color = color }
-    private val head = android.graphics.Paint().apply { this.color = Color.WHITE; strokeWidth = 4f }
-    override fun onDraw(c: android.graphics.Canvas) {
-        val w = width.toFloat() / maxOf(1, peaks.size)
-        peaks.forEachIndexed { i, v -> c.drawRect(i * w, height / 2 * (1 - v), (i + 0.8f) * w, height / 2 * (1 + v), paint) }
-        if (length > 0) { val x = (Native.shown(d) / length).toFloat() * width; c.drawLine(x, 0f, x, height.toFloat(), head)
-            val p = Native.position(d); val t = Native.seconds(d)
-            if (p > 0 && t > 0) {
-                head.textSize = 30f
-                c.drawText("%s / -%s".format(clock(t), clock(length * t / p - t)), 8f, 32f, head)
-            } }
-        postInvalidateDelayed(33)
-    }
-    private fun clock(s: Double) = "%d:%02d".format(s.toInt() / 60, s.toInt() % 60)
-    override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
-        if (length > 0) Native.set(d, 8, (e.x / width).coerceIn(0f, 1f) * length.toFloat())
-        return true
-    }
-}
-
-// Platter centre scratches (vinyl mode); the outer ring, or CDJ mode, bends tempo.
-class Jog(context: android.content.Context, private val d: Int, private val color: Int) : android.view.View(context) {
-    var vinyl = true
-    private var last = 0f
-    private var scratching = false
-    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
-    override fun onDraw(c: android.graphics.Canvas) {
-        val x = width / 2f; val y = height / 2f; val r = minOf(x, y) - 4
-        paint.color = color; c.drawCircle(x, y, r, paint)
-        paint.color = Color.rgb(34, 34, 38); c.drawCircle(x, y, r * 0.93f, paint)
-        paint.color = Color.rgb(60, 60, 66); c.drawCircle(x, y, r * 0.7f, paint)
-        val a = Math.toRadians((Native.seconds(d) - if (Native.playing(d)) Native.delayMs / 1000.0 else 0.0) / 1.8 * 360 - 90)
-        paint.color = Color.WHITE; paint.strokeWidth = 8f
-        c.drawLine(x, y, x + (r * 0.68 * Math.cos(a)).toFloat(), y + (r * 0.68 * Math.sin(a)).toFloat(), paint)
-        postInvalidateDelayed(33)
-    }
-    override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
-        val dx = e.x - width / 2f; val dy = e.y - height / 2f
-        val angle = Math.toDegrees(Math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
-        when (e.actionMasked) {
-            android.view.MotionEvent.ACTION_DOWN -> {
-                parent.requestDisallowInterceptTouchEvent(true)
-                scratching = vinyl && Math.hypot(dx.toDouble(), dy.toDouble()) < (minOf(width, height) / 2) * 0.7
-                if (scratching) Native.set(d, 14, 1f)
-            }
-            android.view.MotionEvent.ACTION_MOVE -> {
-                val turn = ((angle - last + 540) % 360) - 180
-                if (scratching) Native.set(d, 15, turn / 360f * 1.8f)
-                else Native.set(d, 13, (turn / 100f).coerceIn(-0.15f, 0.15f))
-            }
-            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
-                if (scratching) Native.set(d, 14, 0f)
-        }
-        last = angle
-        return true
-    }
-}
-
 class MainActivity : Activity() {
-    private val wave = arrayOfNulls<Wave>(2)
-    private val hot = Array(2) { FloatArray(8) { -1f } }
-    private val info = arrayOfNulls<TextView>(2)
+    private val titles = arrayOfNulls<TextView>(2)
+    private val bpms = arrayOfNulls<TextView>(2)
+    private val waves = arrayOfNulls<Wave>(2)
+    private val pitches = arrayOfNulls<Fader>(2)
+    private val plays = arrayOfNulls<TextView>(2)
+    private val syncs = arrayOfNulls<TextView>(2)
     private val loading = BooleanArray(2)
+    private val bpm = DoubleArray(2)
+    private val synced = BooleanArray(2)
     private val cue = FloatArray(2)
+    private val hot = Array(2) { FloatArray(4) { -1f } }
+    private val accent = intArrayOf(0xFF00C8FF.toInt(), 0xFFFF9600.toInt())
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
 
-    private val panels = mutableListOf<List<LinearLayout>>()
+    private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private fun line() = LinearLayout(this)
+    private fun wide(h: Int, weight: Float = 0f) = LinearLayout.LayoutParams(-1, h, weight)
+    private fun tall(w: Int, weight: Float = 0f) = LinearLayout.LayoutParams(w, -1, weight)
+    private fun text(s: String, size: Float, color: Int = Color.WHITE) = TextView(this).apply {
+        text = s; textSize = size; setTextColor(color); gravity = Gravity.CENTER; maxLines = 2 }
+    private fun shape(color: Int) = android.graphics.drawable.GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(5).toFloat() }
+    private fun pad(s: String, tap: (TextView) -> Unit) = text(s, 11f).apply {
+        background = shape(0xFF2A2A30.toInt()); setOnClickListener { tap(this) } }
+    private fun row(parent: LinearLayout, items: List<View>, weight: Float = 1f) {
+        val l = line()
+        items.forEach { l.addView(it, tall(0, 1f).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }) }
+        parent.addView(l, wide(0, weight))
+    }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        val root = column().apply { setBackgroundColor(Color.rgb(14, 14, 16)); setPadding(24, 8, 24, 8) }
-        val decks = LinearLayout(this)
-        for (d in 0..1) decks.addView(deck(d), LinearLayout.LayoutParams(0, -2, 1f))
-
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         Native.delayMs = prefs.getInt("delay", 0)
-        val settings = column()
-        val delayText = label("Visual delay (Bluetooth): ${Native.delayMs} ms")
-        settings.addView(delayText)
-        slider(settings, "0 – 1000 ms", Native.delayMs) {
-            Native.delayMs = it; delayText.text = "Visual delay (Bluetooth): $it ms"
-            prefs.edit().putInt("delay", it).apply()
-        }
-
-        val tabs = LinearLayout(this)
-        fun select(page: Int) {
-            panels.forEach { deck -> deck.forEachIndexed { i, v -> v.visibility = if (i == page) View.VISIBLE else View.GONE } }
-            settings.visibility = if (page == 3) View.VISIBLE else View.GONE
-            for (i in 0 until tabs.childCount) tabs.getChildAt(i).alpha = if (i == page) 1f else 0.5f
-        }
-        listOf("PERFORM", "CUES / LOOPS", "FX", "MIXER").forEachIndexed { i, n ->
-            tabs.addView(button(n) { select(i) }, LinearLayout.LayoutParams(0, -2, 1f)) }
-
-        val body = column().apply { addView(decks); addView(settings) }
-        root.addView(tabs)
-        root.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        slider(root, "A  ◀  CROSSFADER  ▶  B", 500) { Native.set(0, 9, it / 1000f) }
-        select(0)
-        registerReceiver(noisy, android.content.IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        val root = line().apply { setBackgroundColor(0xFF0B0B0D.toInt()); setPadding(dp(4), dp(3), dp(4), dp(3)) }
+        root.addView(deck(0), tall(0, 1f))
+        root.addView(centre(), tall(0, 0.85f))
+        root.addView(deck(1), tall(0, 1f))
         setContentView(root)
+        registerReceiver(noisy, android.content.IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
         if (!Native.start()) toast("Could not open audio output")
+        tick()
     }
 
-    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-    private fun label(s: String, c: Int = Color.WHITE) = TextView(this).apply { text = s; setTextColor(c) }
+    @Suppress("DEPRECATION")
+    override fun onWindowFocusChanged(has: Boolean) {
+        super.onWindowFocusChanged(has)
+        if (has) window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+    }
+
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
-    private fun button(name: String, tap: (Button) -> Unit) = Button(this).apply { text = name; setOnClickListener { tap(this) } }
-    private fun row(parent: LinearLayout, vararg items: View) {
-        val line = LinearLayout(this)
-        items.forEach { line.addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
-        parent.addView(line)
+
+    private fun tick() {
+        for (d in 0..1) {
+            val r = Native.rate(d)
+            if (bpm[d] > 0 && !loading[d]) bpms[d]?.text = "%.1f\n%+.1f%%".format(bpm[d] * r, (r - 1) * 100)
+            pitches[d]?.v = 0.5f + (r - 1) / 0.16f
+            plays[d]?.text = if (Native.playing(d)) "❚❚" else "▶"
+            syncs[d]?.background = shape(if (synced[d]) accent[d] else 0xFF2A2A30.toInt())
+        }
+        handler.postDelayed({ tick() }, 100)
     }
 
     private fun deck(d: Int): LinearLayout {
-        val root = column().apply { setPadding(12, 0, 12, 0) }
-        val accent = if (d == 0) Color.rgb(0, 200, 255) else Color.rgb(255, 150, 0)
-        info[d] = label("DECK ${"AB"[d]} · no track", accent).also { root.addView(it) }
-        row(root,
-            button("LOAD") { openLibrary(d) },
-            button("PLAY") { if (Native.playing(d)) Native.set(d, 0, 0f) else if (focus()) Native.set(d, 0, 1f) },
-            // Stopped: store the cue point. Playing: return to it and stop.
-            button("CUE") {
-                if (Native.playing(d)) { Native.set(d, 0, 0f); Native.set(d, 8, cue[d]) }
-                else cue[d] = Native.position(d).toFloat()
-            },
-            button("SYNC") { b ->
-                Native.set(d, 7, 1f)
-                b.postDelayed({ toast("Deck ${"AB"[d]} tempo %+.1f%%".format((Native.rate(d) - 1) * 100)) }, 100)
-            })
-        wave[d] = Wave(this, d, accent).also { root.addView(it, LinearLayout.LayoutParams(-1, 130)) }
-        val (play, cues, fxPage, mixer) = List(4) { column().also { root.addView(it) } }
-        panels.add(listOf(play, cues, fxPage, mixer))
+        val root = column()
+        val head = line()
+        head.addView(pad("LOAD") { openLibrary(d) }, tall(dp(48)))
+        titles[d] = text("Deck ${"AB"[d]}: load a song", 12f, accent[d]).also {
+            it.ellipsize = android.text.TextUtils.TruncateAt.END; head.addView(it, tall(0, 1f)) }
+        root.addView(head, wide(dp(34)))
+        val strip = line()
+        waves[d] = Wave(this, d, accent[d]).also { strip.addView(it, tall(0, 1f)) }
+        bpms[d] = text("---", 13f).also { strip.addView(it, tall(dp(52))) }
+        root.addView(strip, wide(dp(46)))
 
-        val jog = Jog(this, d, accent)
-        play.addView(jog, LinearLayout.LayoutParams(-1, 400))
+        val middle = line()
+        val jog = Jog(this, d, accent[d])
+        val side = column()
+        pitches[d] = Fader(this, true, 0.5f, accent[d]) { Native.set(d, 1, 1f + (it - 0.5f) * 0.16f); synced[d] = false }
+        side.addView(pitches[d], wide(0, 1f))
+        side.addView(pad("RESET") { synced[d] = false; Native.set(d, 24, 0f) }, wide(dp(24)))
+        side.addView(pad("GLIDE") { synced[d] = false; Native.set(d, 23, 0f) }, wide(dp(24)).apply { topMargin = dp(3) })
+        if (d == 0) middle.addView(side, tall(dp(42)))
+        middle.addView(jog, tall(0, 1f))
+        if (d == 1) middle.addView(side, tall(dp(42)))
+        root.addView(middle, wide(0, 1f))
+
+        val cueButton = pad("CUE") {
+            if (Native.playing(d)) { Native.set(d, 0, 0f); Native.set(d, 8, cue[d]) }
+            else cue[d] = Native.position(d).toFloat() }
+        plays[d] = pad("▶") { if (Native.playing(d)) Native.set(d, 0, 0f) else if (focus()) Native.set(d, 0, 1f) }
+        syncs[d] = pad("SYNC") {
+            synced[d] = !synced[d]; if (synced[d]) synced[1 - d] = false
+            Native.set(d, 7, if (synced[d]) 1f else 0f) }
+        val buttons = line()
+        for (b in listOf(cueButton, plays[d]!!, syncs[d]!!))
+            buttons.addView(b, tall(0, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+        root.addView(buttons, wide(dp(48)))
+        val extras = line()
+        extras.addView(pad("VINYL") { b -> jog.vinyl = !jog.vinyl; b.text = if (jog.vinyl) "VINYL" else "CDJ" }, tall(0, 1f))
         var locked = false
-        row(play,
-            button("KEY LOCK: OFF") { b -> locked = !locked; Native.set(d, 12, if (locked) 1f else 0f); b.text = if (locked) "KEY LOCK: ON" else "KEY LOCK: OFF" },
-            button("VINYL") { b -> jog.vinyl = !jog.vinyl; b.text = if (jog.vinyl) "VINYL" else "CDJ" })
-        slider(play, "Pitch ±8%", 500) { Native.set(d, 1, 1f + (it - 500) / 6250f) }
-
-        for (first in listOf(0, 4)) row(cues, *Array<View>(4) { n ->
-            val i = first + n
-            button("CUE ${i + 1}") { if (hot[d][i] < 0) hot[d][i] = Native.position(d).toFloat() else Native.set(d, 8, hot[d][i]) }
-                .apply { setOnLongClickListener { hot[d][i] = -1f; true } }
-        })
-        val beats = floatArrayOf(1f, 4f, 8f, 16f, 0f)
-        row(cues, *Array<View>(5) { i -> button(listOf("L1", "L4", "L8", "L16", "EXIT")[i]) { Native.set(d, 10, beats[i]) } })
-        row(cues, button("IN") { Native.set(d, 20, 0f) }, button("OUT") { Native.set(d, 21, 0f) },
-            button("½") { Native.set(d, 22, 0.5f) }, button("2×") { Native.set(d, 22, 2f) })
-
-        val names = listOf("OFF", "DELAY", "REVERB", "FLANGER", "CHORUS", "PHASER", "SWEEP")
-        var fx = 0
-        fxPage.addView(button("FX: OFF") { b -> fx = (fx + 1) % names.size; Native.set(d, 16, fx.toFloat()); b.text = "FX: ${names[fx]}" })
-        slider(fxPage, "FX amount", 500) { Native.set(d, 17, it / 1000f) }
-        slider(fxPage, "Echo", 0) { Native.set(d, 11, it / 1250f) }
-        fun hold(name: String, beat: Float) = button(name) {}.apply {
-            setOnTouchListener { _, e ->
-                if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) Native.set(d, 18, beat)
-                if (e.actionMasked == android.view.MotionEvent.ACTION_UP || e.actionMasked == android.view.MotionEvent.ACTION_CANCEL) Native.set(d, 18, 0f)
-                false
-            }
-        }
-        row(fxPage, hold("ROLL ¼", 0.25f), hold("ROLL ½", 0.5f), hold("ROLL 1", 1f), button("SPIN") { Native.set(d, 19, 1f) })
-
-        for ((name, p) in listOf("High" to 5, "Mid" to 4, "Low" to 3))
-            slider(mixer, name, 500) { Native.set(d, p, it / 500f) }
-        slider(mixer, "Filter: low-pass ◀ ▶ high-pass", 500) { Native.set(d, 6, (it - 500) / 500f) }
-        slider(mixer, "Volume", 1000) { Native.set(d, 2, it / 1000f) }
+        extras.addView(pad("KEY LOCK") { b -> locked = !locked; Native.set(d, 12, if (locked) 1f else 0f)
+            b.background = shape(if (locked) accent[d] else 0xFF2A2A30.toInt()) }, tall(0, 1f))
+        extras.addView(pad("SET 1") { Native.set(d, 25, 0f) }, tall(0, 1f))
+        root.addView(extras, wide(dp(24)).apply { topMargin = dp(3) })
         return root
     }
 
-    private fun slider(parent: LinearLayout, name: String, start: Int, change: (Int) -> Unit) {
-        parent.addView(label(name, Color.LTGRAY))
-        parent.addView(SeekBar(this).apply {
-            max = 1000; progress = start
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar, p: Int, user: Boolean) = change(p)
-                override fun onStartTrackingTouch(s: SeekBar) {}
-                override fun onStopTrackingTouch(s: SeekBar) {}
-            })
-        }, LinearLayout.LayoutParams(-1, 72))
+    private fun centre(): LinearLayout {
+        val root = column().apply { setPadding(dp(6), 0, dp(6), 0) }
+        val panels = listOf(mixer(), pages { d, p -> cues(d, p) }, pages { d, p -> loops(d, p) }, pages { d, p -> effects(d, p) })
+        val tabs = line()
+        fun select(n: Int) {
+            panels.forEachIndexed { i, v -> v.visibility = if (i == n) View.VISIBLE else View.GONE }
+            for (i in 0 until tabs.childCount) tabs.getChildAt(i).alpha = if (i == n) 1f else 0.45f
+        }
+        listOf("MIX", "CUES", "LOOPS", "FX").forEachIndexed { i, n ->
+            tabs.addView(pad(n) { select(i) }, tall(0, 1f).apply { setMargins(dp(1), 0, dp(1), 0) }) }
+        root.addView(tabs, wide(dp(30)))
+        panels.forEach { root.addView(it, wide(0, 1f)) }
+        root.addView(Fader(this, false, 0.5f, Color.WHITE) { Native.set(0, 9, it) },
+            LinearLayout.LayoutParams(dp(170), dp(44)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        select(0)
+        return root
+    }
+
+    private fun pages(fill: (Int, LinearLayout) -> Unit) = line().apply {
+        for (d in 0..1) { val p = column(); fill(d, p); addView(p, tall(0, 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) }) }
+    }
+
+    private fun mixer(): LinearLayout {
+        val root = line()
+        val volumes = (0..1).map { d -> Fader(this, true, 0f, accent[d]) { Native.set(d, 2, 1f - it) } }
+        for (d in 0..1) {
+            val knobs = column()
+            for ((n, id) in listOf("HI" to 5, "MID" to 4, "LOW" to 3))
+                knobs.addView(Knob(this, n, 0.5f, accent[d]) { Native.set(d, id, it * 2) }, wide(0, 1f))
+            knobs.addView(Knob(this, "FILTER", 0.5f, Color.WHITE) { Native.set(d, 6, it * 2 - 1) }, wide(0, 1f))
+            if (d == 0) { root.addView(knobs, tall(0, 1f)); volumes.forEach { root.addView(it, tall(0, 0.7f)) } }
+            else root.addView(knobs, tall(0, 1f))
+        }
+        return root
+    }
+
+    private fun cues(d: Int, p: LinearLayout) {
+        for (i in 0..3) row(p, listOf(pad("CUE ${i + 1}") {
+            if (hot[d][i] < 0) hot[d][i] = Native.position(d).toFloat() else Native.set(d, 8, hot[d][i])
+        }.apply { setOnLongClickListener { hot[d][i] = -1f; true } }))
+    }
+
+    private fun loops(d: Int, p: LinearLayout) {
+        val set = { id: Int, v: Float -> Native.set(d, id, v) }
+        row(p, listOf(pad("1") { set(10, 1f) }, pad("4") { set(10, 4f) }))
+        row(p, listOf(pad("8") { set(10, 8f) }, pad("16") { set(10, 16f) }))
+        row(p, listOf(pad("IN") { set(20, 0f) }, pad("OUT") { set(21, 0f) }))
+        row(p, listOf(pad("½") { set(22, 0.5f) }, pad("2×") { set(22, 2f) }))
+        row(p, listOf(pad("EXIT") { set(10, 0f) }))
+    }
+
+    private fun effects(d: Int, p: LinearLayout) {
+        val names = listOf("FX OFF", "DELAY", "REVERB", "FLANGER", "CHORUS", "PHASER", "SWEEP")
+        var fx = 0
+        row(p, listOf(pad(names[0]) { b -> fx = (fx + 1) % names.size; Native.set(d, 16, fx.toFloat()); b.text = names[fx] }))
+        row(p, listOf(Knob(this, "AMOUNT", 0.5f, accent[d]) { Native.set(d, 17, it) },
+            Knob(this, "ECHO", 0f, accent[d]) { Native.set(d, 11, it * 0.8f) }), 1.6f)
+        row(p, listOf(pad("ROLL") {}.apply { setOnTouchListener { _, e ->
+            if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) Native.set(d, 18, 0.5f)
+            if (e.actionMasked == android.view.MotionEvent.ACTION_UP || e.actionMasked == android.view.MotionEvent.ACTION_CANCEL) Native.set(d, 18, 0f)
+            false } }, pad("SPIN") { Native.set(d, 19, 1f) }))
+        if (d == 0) row(p, listOf(pad("BT DELAY") { delayDialog() }))
+        else row(p, listOf(View(this)))
+    }
+
+    private fun delayDialog() {
+        val bar = SeekBar(this).apply { max = 1000; progress = Native.delayMs }
+        android.app.AlertDialog.Builder(this).setTitle("Visual delay, 0 to 1000 ms").setView(bar)
+            .setPositiveButton("Save") { _, _ ->
+                Native.delayMs = bar.progress
+                getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("delay", bar.progress).apply()
+            }.show()
     }
 
     override fun onActivityResult(d: Int, result: Int, data: Intent?) {
@@ -248,15 +249,27 @@ class MainActivity : Activity() {
     }
     override fun onDestroy() { unregisterReceiver(noisy); pauseAll(); super.onDestroy() }
 
-    private fun load(d: Int, uri: Uri, title: String) {
+    private fun load(d: Int, uri: Uri, name: String) {
         if (loading[d]) return
+        if (Native.playing(d)) { toast("Stop deck ${"AB"[d]} before loading"); return }
         loading[d] = true
-        info[d]?.text = "Decoding and analysing…"
+        val shownName = name.ifEmpty {
+            contentResolver.query(uri, arrayOf("_display_name"), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "Track" }
+        titles[d]?.text = shownName
+        bpms[d]?.text = "…"
         thread {
             var peaks = FloatArray(0)
-            val message = try { "%.1f BPM".format(decode(d, uri)).also { peaks = Native.peaks(d, 300) } } catch (e: Exception) { "Load failed: ${e.message}" }
-            runOnUiThread { info[d]?.text = "DECK ${"AB"[d]} · $message  $title"; cue[d] = 0f; loading[d] = false
-                if (peaks.isNotEmpty()) { hot[d].fill(-1f); wave[d]?.peaks = peaks; wave[d]?.length = Native.length(d) } }
+            var found = 0.0
+            var error = ""
+            try { found = decode(d, uri); peaks = Native.peaks(d, 300) } catch (e: Exception) { error = "Load failed: ${e.message}" }
+            runOnUiThread {
+                loading[d] = false
+                if (error.isNotEmpty()) { toast(error); bpms[d]?.text = "---" }
+                else {
+                    bpm[d] = found; cue[d] = 0f; hot[d].fill(-1f)
+                    waves[d]?.peaks = peaks; waves[d]?.length = Native.length(d)
+                }
+            }
         }
     }
 
@@ -269,6 +282,7 @@ class MainActivity : Activity() {
         val format = ex.getTrackFormat(track)
         val codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
         try {
+            format.setInteger("operating-rate", 32767)
             codec.configure(format, null, null, 0); codec.start()
             var rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
@@ -277,15 +291,16 @@ class MainActivity : Activity() {
             var total = 0L
             Native.begin(d)
             while (true) {
-                if (!inputDone) {
-                    val i = codec.dequeueInputBuffer(10000)
-                    if (i >= 0) {
+                while (!inputDone) {
+                    val i = codec.dequeueInputBuffer(0)
+                    if (i < 0) break
+                    else {
                         val n = ex.readSampleData(codec.getInputBuffer(i)!!, 0)
                         if (n < 0) { codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inputDone = true }
                         else { codec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
                     }
                 }
-                val o = codec.dequeueOutputBuffer(meta, 10000)
+                val o = codec.dequeueOutputBuffer(meta, 1000)
                 if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     val f = codec.outputFormat
                     rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE); channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
@@ -296,7 +311,8 @@ class MainActivity : Activity() {
                     buf.position(meta.offset); buf.limit(meta.offset + meta.size)
                     val src = buf.order(ByteOrder.nativeOrder()).asShortBuffer()
                     val frames = src.remaining() / channels
-                    val stereo = ShortArray(frames * 2) { src.get((it / 2) * channels + minOf(it % 2, channels - 1)) }
+                    val stereo = ShortArray(frames * 2)
+                    if (channels == 2) src.get(stereo) else for (k in stereo.indices) stereo[k] = src.get((k / 2) * channels + minOf(k % 2, channels - 1))
                     total += frames
                     require(total < rate * 900L) { "track longer than 15 minutes" }
                     Native.append(d, stereo, stereo.size)

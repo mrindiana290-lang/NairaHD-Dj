@@ -1,0 +1,143 @@
+package com.nairahd.dj
+
+import android.content.Context
+import android.graphics.*
+import android.view.MotionEvent
+import android.view.View
+import kotlin.math.*
+
+private fun brush() = Paint(Paint.ANTI_ALIAS_FLAG)
+private fun View.grab() = parent.requestDisallowInterceptTouchEvent(true)
+
+/** Drag up or down; double-tap returns to the start value. */
+class Knob(c: Context, private val name: String, private val start: Float, private val color: Int,
+           private val change: (Float) -> Unit) : View(c) {
+    private var v = start
+    private var lastY = 0f
+    private var tapped = 0L
+    private val p = brush()
+    override fun onDraw(c: Canvas) {
+        val r = min(width / 2f, height * 0.36f) - 4
+        val cx = width / 2f; val cy = r + 3
+        p.style = Paint.Style.FILL; p.color = 0xFF2A2A30.toInt(); c.drawCircle(cx, cy, r, p)
+        p.color = color; p.strokeWidth = r * 0.16f
+        val a = Math.toRadians(135 + v * 270.0)
+        c.drawLine(cx, cy, cx + (r * cos(a)).toFloat(), cy + (r * sin(a)).toFloat(), p)
+        p.color = Color.LTGRAY; p.textAlign = Paint.Align.CENTER; p.textSize = height * 0.2f
+        c.drawText(name, cx, height - 4f, p)
+    }
+    private fun set(x: Float) { v = x.coerceIn(0f, 1f); change(v); invalidate() }
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            grab()
+            if (e.eventTime - tapped < 300) set(start)
+            tapped = e.eventTime
+        } else if (e.actionMasked == MotionEvent.ACTION_MOVE) set(v + (lastY - e.y) / 250f)
+        lastY = e.y
+        return true
+    }
+}
+
+/** Relative fader, 0..1: it never jumps when touched. */
+class Fader(c: Context, private val vertical: Boolean, start: Float, private val color: Int,
+            private val change: (Float) -> Unit) : View(c) {
+    var v = start
+        set(x) { field = x.coerceIn(0f, 1f); invalidate() }
+    private var last = 0f
+    private val p = brush()
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat(); val h = height.toFloat(); val cap = 30f
+        p.color = 0xFF2A2A30.toInt()
+        if (vertical) c.drawRoundRect(w / 2 - 5, 0f, w / 2 + 5, h, 5f, 5f, p)
+        else c.drawRoundRect(0f, h / 2 - 5, w, h / 2 + 5, 5f, 5f, p)
+        p.color = 0xFF777780.toInt()
+        if (vertical) c.drawRect(w * 0.2f, h / 2 - 1, w * 0.8f, h / 2 + 1, p) else c.drawRect(w / 2 - 1, h * 0.2f, w / 2 + 1, h * 0.8f, p)
+        p.color = 0xFFD8D8DE.toInt()
+        val at = v * ((if (vertical) h else w) - cap)
+        val box = if (vertical) RectF(w * 0.1f, at, w * 0.9f, at + cap) else RectF(at, h * 0.1f, at + cap, h * 0.9f)
+        c.drawRoundRect(box, 6f, 6f, p)
+        p.color = color
+        if (vertical) c.drawRect(box.left, at + 13, box.right, at + 17, p) else c.drawRect(at + 13, box.top, at + 17, box.bottom, p)
+    }
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val now = if (vertical) e.y else e.x
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) grab()
+        else if (e.actionMasked == MotionEvent.ACTION_MOVE) {
+            v += (now - last) / ((if (vertical) height else width) - 30f)
+            change(v)
+        }
+        last = now
+        return true
+    }
+}
+
+class Wave(c: Context, private val d: Int, private val color: Int) : View(c) {
+    var peaks = FloatArray(0)
+    var length = 0.0
+    private val p = brush()
+    private fun clock(s: Double) = "%d:%02d".format(s.toInt() / 60, s.toInt() % 60)
+    override fun onDraw(c: Canvas) {
+        c.drawColor(0xFF17171B.toInt())
+        val w = width.toFloat() / maxOf(1, peaks.size)
+        p.color = color
+        peaks.forEachIndexed { i, v -> c.drawRect(i * w, height / 2 * (1 - v), (i + 0.8f) * w, height / 2 * (1 + v), p) }
+        if (length > 0) {
+            p.color = Color.WHITE
+            val x = (Native.shown(d) / length).toFloat() * width
+            c.drawRect(x - 2, 0f, x + 2, height.toFloat(), p)
+            val at = Native.position(d); val t = Native.seconds(d)
+            if (at > 0 && t > 0) { p.textSize = height * 0.35f; c.drawText("-" + clock(length * t / at - t), 6f, height * 0.38f, p) }
+        }
+        postInvalidateDelayed(33)
+    }
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (length > 0 && !Native.playing(d)) Native.set(d, 8, (e.x / width).coerceIn(0f, 1f) * length.toFloat())
+        return true
+    }
+}
+
+/** Centre scratches in vinyl mode; the outer ring bends tempo (or searches when paused). */
+class Jog(c: Context, private val d: Int, private val color: Int) : View(c) {
+    var vinyl = true
+    private var last = 0f
+    private var scratching = false
+    private val p = brush()
+    private fun radius() = min(width, height) / 2f - 4
+    override fun onDraw(c: Canvas) {
+        val x = width / 2f; val y = height / 2f; val r = radius()
+        p.style = Paint.Style.FILL; p.color = 0xFF35353C.toInt(); c.drawCircle(x, y, r, p)
+        p.color = 0xFF111114.toInt(); c.drawCircle(x, y, r * 0.84f, p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 2f; p.color = 0xFF2C2C33.toInt()
+        for (i in 4..7) c.drawCircle(x, y, r * i / 10f, p)
+        p.color = color; p.strokeWidth = if (scratching) 10f else 4f; c.drawCircle(x, y, r * 0.84f, p)
+        p.style = Paint.Style.FILL; c.drawCircle(x, y, r * 0.3f, p)
+        val t = Native.seconds(d) - if (Native.playing(d)) Native.delayMs / 1000.0 else 0.0
+        val a = t / 1.8 * 2 * PI - PI / 2
+        p.color = Color.WHITE; p.strokeWidth = 8f
+        c.drawLine(x + (r * 0.34 * cos(a)).toFloat(), y + (r * 0.34 * sin(a)).toFloat(),
+            x + (r * 0.8 * cos(a)).toFloat(), y + (r * 0.8 * sin(a)).toFloat(), p)
+        postInvalidateDelayed(16)
+    }
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val dx = e.x - width / 2f; val dy = e.y - height / 2f
+        val angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                grab()
+                scratching = vinyl && hypot(dx, dy) < radius() * 0.84f
+                if (scratching) Native.set(d, 14, 1f)
+                performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val turn = ((angle - last + 540) % 360) - 180
+                if (scratching) Native.set(d, 15, turn / 360f * 1.8f)
+                else if (Native.playing(d)) Native.set(d, 13, (turn / 80f).coerceIn(-0.1f, 0.1f))
+                else { // fine search while paused
+                    Native.set(d, 14, 1f); Native.set(d, 15, turn / 360f * 0.5f) }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { Native.set(d, 14, 0f); scratching = false }
+        }
+        last = angle
+        return true
+    }
+}

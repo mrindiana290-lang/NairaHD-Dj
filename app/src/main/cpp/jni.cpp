@@ -28,9 +28,11 @@ FN(jdouble, finish)(JNIEnv*, jobject, jint d, jint sr) {
   pending[d].sr = sr; analyse(pending[d]); double bpm = pending[d].bpm; engine.deck[d].load(std::move(pending[d])); return bpm; }
 FN(void, set)(JNIEnv*, jobject, jint d, jint p, jfloat v) {
   Deck& k = engine.deck[d];
-  switch (p) { case 0: k.playing = v > 0; break; case 1: k.rate = v; break; case 2: k.vol = v; break;
+  switch (p) { case 0: k.playing = v > 0; break; case 1: k.rate = v; k.sync = false; k.glide = false; break; case 2: k.vol = v; break;
     case 3: k.low = v; break; case 4: k.mid = v; break; case 5: k.high = v; break; case 6: k.filter = v; break;
-    case 7: k.sync = true; break; case 8: k.seek = v; break; case 9: engine.xfade = v; break; case 10: k.loop(v); break; case 11: k.echo = v; break;
+    case 7: k.sync = v > 0; k.aligned = false; if (v > 0) engine.deck[1-d].sync = false; break;
+    case 23: k.sync = false; k.glide = true; break; case 24: k.sync = false; k.glide = false; k.rate = 1; break;
+    case 25: { std::lock_guard<std::mutex> l(k.lock); if (k.beatLen() > 0) k.track.down = k.pos; } break; case 8: k.seek = v; break; case 9: engine.xfade = v; break; case 10: k.loop(v); break; case 11: k.echo = v; break;
     case 12: k.keylock = v > 0; break; case 13: k.bend = v; break;
     case 14: if (v > 0) k.scratch = k.pos.load(); k.held = v > 0; break;
     case 16: k.fxType = (int)v; break; case 17: k.fxAmt = v; break; case 18: k.roll = v; break;

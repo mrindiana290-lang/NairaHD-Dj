@@ -8,7 +8,7 @@
 #include "fx.h"
 constexpr double PI = 3.14159265358979323846;
 
-struct Track { std::vector<int16_t> pcm; int sr = 48000; double bpm = 0, first = 0;
+struct Track { std::vector<int16_t> pcm; int sr = 48000; double bpm = 0, first = 0, down = 0;
   size_t frames() const { return pcm.size() / 2; } };
 
 // Fourier tempogram over the onset envelope (first 120 s), 85-175 BPM.
@@ -19,7 +19,9 @@ inline void analyse(Track& t) {
     for (int k = 0; k < hop; k++) { float s = t.pcm[(i*hop+k)*2] / 32768.f; e += s*s; }
     e = std::sqrt(e / hop); o[i] = std::max(0.f, e - prev); prev = e; }
   double best = 0;
-  for (double bpm = 85; bpm <= 175; bpm += 0.02) {
+  for (int pass = 0; pass < 2; pass++) {
+  double from = pass ? t.bpm - 0.2 : 85, to = pass ? t.bpm + 0.2 : 175, inc = pass ? 0.005 : 0.2;
+  for (double bpm = from; bpm <= to; bpm += inc) {
     double period = 60.0 * t.sr / bpm / hop, w = 2*PI/period;
     double cr = std::cos(w), ci = -std::sin(w), pr = 1, pi = 0, re = 0, im = 0;
     for (float v : o) { re += v*pr; im += v*pi; double x = pr*cr - pi*ci; pi = pr*ci + pi*cr; pr = x; }
@@ -27,7 +29,12 @@ inline void analyse(Track& t) {
     if (m > best) { best = m; t.bpm = bpm;
       double i0 = std::fmod(-std::atan2(im, re)/w + period, period);
       t.first = i0 * hop; }
-  }
+  } }
+  // Downbeat guess: the beat of four carrying the most bass.
+  double beat = 60.0*t.sr/t.bpm, sum[4]{}; if (t.bpm <= 0) return;
+  for (int b = 0; b < 128; b++) { size_t at = (size_t)(t.first + b*beat); if (at + 4800 >= t.frames()) break; float lp = 0;
+    for (int i = 0; i < 4800; i++) { lp += 0.02f*(t.pcm[(at+i)*2]/32768.f - lp); sum[b%4] += lp*lp; } }
+  t.down = t.first + (std::max_element(sum, sum+4) - sum)*beat;
 }
 
 struct Deck {
@@ -39,7 +46,7 @@ struct Deck {
   std::atomic<bool> keylock{false}, held{false};
   std::atomic<double> scratch{0};
   Fx fx; std::atomic<int> fxType{0}; std::atomic<float> fxAmt{0.5f}, roll{0};
-  std::atomic<bool> spin{false};
+  std::atomic<bool> spin{false}, glide{false}; bool aligned = false;
   double mark = -1, slip = 0, rollA = 0; bool rolling = false; float spinV = 0;
   void loopIn() { mark = pos; }
   void loopOut() { double b = pos; if (mark >= 0 && b - mark > 1000) { loopA = -1; loopB = b; loopA = mark; } }
@@ -70,7 +77,8 @@ struct Deck {
   void render(float* out, int frames, int outSr, float xgain) {
     std::unique_lock<std::mutex> l(lock, std::try_to_lock);
     if (!l || track.frames() < 2) return;
-    double p = pos, s = seek.exchange(-1); if (s >= 0) p = s;
+    double p = pos, s = seek.exchange(-1); if (s >= 0) { p = s; aligned = false; }
+    if (glide) { float r = rate, m = 0.01f*frames/outSr; rate = r + std::clamp(1 - r, -m, m); if (std::fabs(1 - r) <= m) glide = false; }
     bool on = playing; double base = (double)track.sr / outSr; float bn = bend; bool touch = held;
     double step = (rate + bn) * base; bend = bn * std::exp(-frames/(0.15f*outSr));
     float target[4] = { (on || touch) ? vol*xgain : 0.f, low, mid, high };
@@ -132,20 +140,21 @@ struct Deck {
 
 struct Engine {
   Deck deck[2]; std::atomic<float> xfade{0.5f};
-  // Match tempo (allowing half/double) and beat phase of deck i to the other.
+  // SYNC stays on: follows the other deck's tempo, lines up bars on start, then holds the beat.
   void applySync(int i) {
     Deck &me = deck[i], &m = deck[1-i];
     std::unique_lock<std::mutex> a(me.lock, std::try_to_lock), b(m.lock, std::try_to_lock);
-    if (!a || !b) return;
-    me.sync = false;
-    if (me.track.bpm <= 0 || m.track.bpm <= 0) return;
+    if (!a || !b || me.track.bpm <= 0 || m.track.bpm <= 0) return;
     double r = m.track.bpm * m.rate / me.track.bpm;
     while (r > 1.5) r /= 2; while (r < 0.67) r *= 2;
-    me.rate = (float)r;
-    double mp = (m.pos - m.track.first)/m.beatLen(), mine = (me.pos - me.track.first)/me.beatLen();
-    double d = (mp - std::floor(mp)) - (mine - std::floor(mine)); d -= std::round(d);
-    double np = me.pos + d*me.beatLen(); if (np < 0) np += me.beatLen();
-    me.pos = np;
+    me.rate = (float)r; me.glide = false;
+    if (!me.playing) { me.aligned = false; return; }
+    if (!m.playing || me.held || me.roll > 0 || me.seek >= 0 || std::fabs(me.bend) > 0.005f) return;
+    double n = me.aligned ? 1 : 4, len = n*me.beatLen();
+    double x = (m.pos - m.track.down)/(n*m.beatLen()), y = (me.pos - me.track.down)/len;
+    double d = (x - std::floor(x)) - (y - std::floor(y)); d -= std::round(d);
+    if (!me.aligned || std::fabs(d) > 0.2) { double np = me.pos + d*len; if (np < 0) np += len; me.pos = np; me.aligned = true; }
+    else me.rate = (float)(r*(1 + std::clamp(d*0.5, -0.01, 0.01)));
   }
   void render(float* out, int frames, int sr) {
     for (int i = 0; i < 2; i++) if (deck[i].sync) applySync(i);
