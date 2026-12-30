@@ -1,0 +1,159 @@
+#pragma once
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <mutex>
+#include <vector>
+#include "fx.h"
+constexpr double PI = 3.14159265358979323846;
+
+struct Track { std::vector<int16_t> pcm; int sr = 48000; double bpm = 0, first = 0;
+  size_t frames() const { return pcm.size() / 2; } };
+
+// Fourier tempogram over the onset envelope (first 120 s), 85-175 BPM.
+inline void analyse(Track& t) {
+  const int hop = 512; size_t n = std::min(t.frames(), (size_t)t.sr * 120) / hop;
+  std::vector<float> o(n); float prev = 0;
+  for (size_t i = 0; i < n; i++) { float e = 0;
+    for (int k = 0; k < hop; k++) { float s = t.pcm[(i*hop+k)*2] / 32768.f; e += s*s; }
+    e = std::sqrt(e / hop); o[i] = std::max(0.f, e - prev); prev = e; }
+  double best = 0;
+  for (double bpm = 85; bpm <= 175; bpm += 0.02) {
+    double period = 60.0 * t.sr / bpm / hop, w = 2*PI/period;
+    double cr = std::cos(w), ci = -std::sin(w), pr = 1, pi = 0, re = 0, im = 0;
+    for (float v : o) { re += v*pr; im += v*pi; double x = pr*cr - pi*ci; pi = pr*ci + pi*cr; pr = x; }
+    double m = re*re + im*im;
+    if (m > best) { best = m; t.bpm = bpm;
+      double i0 = std::fmod(-std::atan2(im, re)/w + period, period);
+      t.first = i0 * hop; }
+  }
+}
+
+struct Deck {
+  Track track; std::mutex lock;
+  std::atomic<bool> playing{false}, sync{false};
+  std::atomic<float> rate{1}, vol{1}, low{1}, mid{1}, high{1}, filter{0}; // filter: -1 LP .. +1 HP
+  std::atomic<double> pos{0}, seek{-1}, loopA{-1}, loopB{-1};
+  std::atomic<float> echo{0}, bend{0};
+  std::atomic<bool> keylock{false}, held{false};
+  std::atomic<double> scratch{0};
+  Fx fx; std::atomic<int> fxType{0}; std::atomic<float> fxAmt{0.5f}, roll{0};
+  std::atomic<bool> spin{false};
+  double mark = -1, slip = 0, rollA = 0; bool rolling = false; float spinV = 0;
+  void loopIn() { mark = pos; }
+  void loopOut() { double b = pos; if (mark >= 0 && b - mark > 1000) { loopA = -1; loopB = b; loopA = mark; } }
+  void loopScale(double f) { double a = loopA; if (a < 0) return; double len = (loopB - a)*f; if (len > 1000) loopB = a + len; }
+  double cur = 0, prev = 0; int gk = 0; bool engaged = false; // key-lock grain heads
+  float read(double q, int c) const {
+    if (q < 0) q = 0; size_t n = (size_t)q; if (n + 1 >= track.frames()) return 0;
+    float a = track.pcm[n*2+c], b = track.pcm[n*2+2+c]; return (a + (b-a)*(float)(q-n)) / 32768.f; }
+  // Start of the next grain: the offset near p that best continues from 'from'.
+  double match(double from, double p, double base) const {
+    double best = -1e30, at = p;
+    for (int o = -384; o <= 384; o += 4) { double s = 0;
+      for (int i = 0; i < 512; i += 4) s += read(from + i*base, 0) * read(p + o + i*base, 0);
+      if (s > best) { best = s; at = p + o; } }
+    return at; }
+  std::vector<float> delay = std::vector<float>(192000, 0.f); size_t w = 0; int tail = 0;
+  // Beat loop from the current beat; beats <= 0 exits.
+  void loop(double beats) {
+    double len = beatLen(); loopA = -1; if (beats <= 0 || len <= 0) return;
+    double a = track.first + std::floor((pos - track.first)/len)*len; if (a < 0) a += len;
+    loopB = a + beats*len; loopA = a; }
+  float lp[2]{}, hp[2]{}, ic1[2]{}, ic2[2]{}, g[4]{0,1,1,1};
+
+  void load(Track&& t) { std::lock_guard<std::mutex> l(lock); playing = false; track = std::move(t); pos = 0; seek = -1; loopA = -1; mark = -1; rolling = false; spin = false; spinV = 0; fx.clear(); std::fill(delay.begin(), delay.end(), 0.f); }
+  double beatLen() const { return track.bpm > 0 ? 60.0*track.sr/track.bpm : 0; }
+
+  // Adds into out. Never blocks or allocates.
+  void render(float* out, int frames, int outSr, float xgain) {
+    std::unique_lock<std::mutex> l(lock, std::try_to_lock);
+    if (!l || track.frames() < 2) return;
+    double p = pos, s = seek.exchange(-1); if (s >= 0) p = s;
+    bool on = playing; double base = (double)track.sr / outSr; float bn = bend; bool touch = held;
+    double step = (rate + bn) * base; bend = bn * std::exp(-frames/(0.15f*outSr));
+    float target[4] = { (on || touch) ? vol*xgain : 0.f, low, mid, high };
+    float aL = 1 - std::exp(-2*PI*250/outSr), aH = 1 - std::exp(-2*PI*2500/outSr);
+    float f = filter, hz = f < 0 ? 20000*std::pow(0.006f, -f) : 20*std::pow(250.f, f);
+    float k = 1.0f, gg = std::tan(PI*std::min(hz, outSr*0.45f)/outSr);
+    float a1 = 1/(1 + gg*(gg+k)), a2 = gg*a1, a3 = gg*a2;
+    double la = loopA, lb = loopB;
+    // Echo: 3/4 beat of the playing tempo, 375 ms if unknown.
+    double sec = track.bpm > 0 ? 45.0/(track.bpm*rate) : 0.375;
+    size_t d = std::min((size_t)(sec*outSr), delay.size()/2 - 1), ring = delay.size()/2;
+    float wet = echo, amt = fxAmt, rb = roll;
+    fx.type = fxType; fx.sr = outSr; fx.beat = track.bpm > 0 ? 60.0/(track.bpm*rate) : 0.5;
+    for (int i = 0; i < frames; i++) {
+      for (int j = 0; j < 4; j++) g[j] += (target[j] - g[j]) * 0.004f;
+      bool live = on || touch || g[0] >= 0.0001f;
+      if (live) tail = outSr*4; else if (tail <= 0) break; else tail--;
+      if (touch) step = std::clamp((scratch - p)*0.003, -8.0, 8.0);
+      if (!touch && la >= 0 && p >= lb) p = la + std::fmod(p - la, lb - la);
+      // Beat roll: repeat a slice, then resume where the track would have been.
+      double rl = rb*beatLen();
+      if (rl > 0 && on && !touch) {
+        if (!rolling) { rolling = true; slip = p; rollA = track.first + std::floor((p - track.first)/rl)*rl; }
+        if (p >= rollA + rl) p = rollA + std::fmod(p - rollA, rl);
+        slip += step;
+      } else if (rolling) { rolling = false; p = slip; }
+      if (spin && on) { // backspin: reverse, slow down, stop
+        if (spinV == 0) spinV = -4;
+        step = spinV*base; spinV *= 1 - 1/(0.35f*outSr);
+        if (spinV > -0.2f) { playing = on = false; spin = false; spinV = 0; }
+      }
+      size_t n = (size_t)p; if (n + 1 >= track.frames()) { playing = on = false; live = false; n = 0; }
+      bool kl = keylock && on && !touch && !spin;
+      if (kl) {
+        if (!engaged) { cur = p; gk = 0; engaged = true; }
+        if (gk == 0) { prev = cur; cur = match(prev, p, base); }
+      } else engaged = false;
+      for (int c = 0; c < 2; c++) {
+        float x = 0;
+        if (live && kl) { float m = std::min(gk/512.f, 1.f); x = read(prev, c)*(1-m) + read(cur, c)*m; }
+        else if (live) x = read(p, c);
+        lp[c] += aL*(x - lp[c]); hp[c] += aH*(x - hp[c]);
+        float lo = lp[c], hi = x - hp[c], md = x - lo - hi;
+        float y = lo*g[1] + md*g[2] + hi*g[3];
+        float v3 = y - ic2[c], v1 = a1*ic1[c] + a2*v3, v2 = ic2[c] + a2*ic1[c] + a3*v3;
+        ic1[c] = 2*v1 - ic1[c]; ic2[c] = 2*v2 - ic2[c];
+        if (f < -0.02f) y = v2; else if (f > 0.02f) y = y - k*v1 - v2;
+        float e = delay[((w + ring - d) % ring)*2 + c], dry = fx.run(y*g[0], c, amt);
+        delay[w*2+c] = dry*wet + e*0.5f;
+        out[i*2+c] += dry + e;
+      }
+      w = (w + 1) % ring; fx.tick();
+      if (kl) { cur += base; prev += base; gk = (gk + 1) % 1024; }
+      if (live) p = std::max(0.0, p + step);
+    }
+    pos = p;
+  }
+};
+
+struct Engine {
+  Deck deck[2]; std::atomic<float> xfade{0.5f};
+  // Match tempo (allowing half/double) and beat phase of deck i to the other.
+  void applySync(int i) {
+    Deck &me = deck[i], &m = deck[1-i];
+    std::unique_lock<std::mutex> a(me.lock, std::try_to_lock), b(m.lock, std::try_to_lock);
+    if (!a || !b) return;
+    me.sync = false;
+    if (me.track.bpm <= 0 || m.track.bpm <= 0) return;
+    double r = m.track.bpm * m.rate / me.track.bpm;
+    while (r > 1.5) r /= 2; while (r < 0.67) r *= 2;
+    me.rate = (float)r;
+    double mp = (m.pos - m.track.first)/m.beatLen(), mine = (me.pos - me.track.first)/me.beatLen();
+    double d = (mp - std::floor(mp)) - (mine - std::floor(mine)); d -= std::round(d);
+    double np = me.pos + d*me.beatLen(); if (np < 0) np += me.beatLen();
+    me.pos = np;
+  }
+  void render(float* out, int frames, int sr) {
+    for (int i = 0; i < 2; i++) if (deck[i].sync) applySync(i);
+    std::fill(out, out + frames*2, 0.f);
+    float x = xfade;
+    deck[0].render(out, frames, sr, std::cos(x*PI/2));
+    deck[1].render(out, frames, sr, std::sin(x*PI/2));
+    for (int i = 0; i < frames*2; i++) { float v = out[i], m = std::fabs(v); // soft clip above 0.8
+      if (m > 0.8f) out[i] = std::copysign(0.8f + 0.2f*std::tanh((m-0.8f)/0.2f), v); }
+  }
+};

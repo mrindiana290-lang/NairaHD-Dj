@@ -1,0 +1,37 @@
+#include <cstdio>
+#include "../app/src/main/cpp/engine.h"
+Track clicks(double bpm, double off) { Track t; t.pcm.assign(48000*120*2, 0);
+  for (double b = off*48000; b < 48000*119; b += 60*48000/bpm)
+    for (int k = 0; k < 1500; k++) { int16_t v = 20000*std::sin(k*0.13)*std::exp(-k/300.0);
+      t.pcm[((size_t)b+k)*2] = t.pcm[((size_t)b+k)*2+1] = v; }
+  analyse(t); return t; }
+double tone(double hz, float lo) { Engine e; Track t; t.pcm.resize(48000*2*5); for (size_t i = 0; i < t.frames(); i++) t.pcm[i*2] = t.pcm[i*2+1] = 10000*std::sin(2*PI*hz*i/48000);
+  e.deck[0].load(std::move(t)); e.deck[0].low = lo; e.deck[0].playing = true; e.xfade = 0; std::vector<float> o(960); double s = 0;
+  for (int i = 0; i < 300; i++) { e.render(o.data(), 480, 48000); if (i > 100) for (float v : o) s += v*v; } return std::sqrt(s); }
+double pitch(bool lock) { Engine e; Track t; t.pcm.resize(48000*2*10); for (size_t i = 0; i < t.frames(); i++) t.pcm[i*2] = t.pcm[i*2+1] = 10000*std::sin(2*PI*440*i/48000);
+  Deck& d = e.deck[0]; d.load(std::move(t)); d.rate = 1.08f; d.keylock = lock; d.playing = true; e.xfade = 0; std::vector<float> o(960); float last = 0; int n = 0;
+  for (int i = 0; i < 500; i++) { e.render(o.data(), 480, 48000); if (i >= 100) for (int j = 0; j < 480; j++) { if (last < 0 && o[j*2] >= 0) n++; last = o[j*2]; } }
+  return n/4.0; }
+int main() {
+  Engine e; e.deck[0].load(clicks(124, 0.1)); e.deck[1].load(clicks(128, 0.33));
+  printf("BPM A %.2f (124)  B %.2f (128)\n", e.deck[0].track.bpm, e.deck[1].track.bpm);
+  std::vector<float> out(960);
+  auto run = [&](int sec) { for (int i = 0; i < sec*100; i++) e.render(out.data(), 480, 48000); };
+  e.deck[0].playing = true; run(5); e.deck[1].playing = true; e.deck[1].sync = true;
+  for (int s : {1, 30, 30}) { run(s);
+    // true phase from the generator's known click positions
+    auto ph = [&](int i, double bpm, double off) { double x = (e.deck[i].pos - off*48000)/(60*48000/bpm); return x - std::floor(x); };
+    double d = ph(1,128,0.33) - ph(0,124,0.1); d -= std::round(d);
+    printf("after +%ds: beat offset %.1f ms\n", s, d*60000/124); }
+  e.deck[0].loop(4); run(20);
+  printf("loop holds: %s\n", e.deck[0].pos >= e.deck[0].loopA && e.deck[0].pos <= e.deck[0].loopB ? "yes" : "NO");
+  printf("440 Hz at +8%%: plain %.1f Hz, key lock %.1f Hz\n", pitch(false), pitch(true));
+  { Deck& d = e.deck[0]; d.loop(0); d.seek = 200000; run(1); d.playing = false; run(1); d.scratch = d.pos.load(); d.held = true; d.scratch = d.scratch - 48000; run(1);
+    printf("scratch back 1 s landed %.3f s off\n", (d.pos - d.scratch)/48000); d.held = false; }
+  { Deck& d = e.deck[0]; d.scratch = 0; d.seek = 100000; d.playing = true; e.xfade = 0; run(1);
+    bool ok = true; for (int t = 1; t <= 6; t++) { d.fxType = t; for (int i = 0; i < 300; i++) { e.render(out.data(), 480, 48000); for (float v : out) if (!std::isfinite(v) || std::fabs(v) > 1) ok = false; } }
+    d.fxType = 0; printf("6 effects stay in range: %s\n", ok ? "yes" : "NO");
+    double a = d.pos; d.roll = 0.25f; run(2); d.roll = 0; run(1); printf("roll slip error: %.0f samples\n", d.pos - a - 3*48000.0);
+    d.spin = true; run(3); printf("backspin stops deck: %s\n", d.playing ? "NO" : "yes"); }
+  printf("low kill at 60 Hz: %.1f dB\n", 20*std::log10(tone(60,0)/tone(60,1)));
+}

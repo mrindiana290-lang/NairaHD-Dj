@@ -1,0 +1,14 @@
+plugins { id "com.android.application"; id "org.jetbrains.kotlin.android" }
+android {
+  namespace "com.nairahd.dj"
+  compileSdk 34
+  defaultConfig {
+    applicationId "com.nairahd.dj"; minSdk 26; targetSdk 34; versionCode 5; versionName "0.5.0"
+    externalNativeBuild { cmake { arguments "-DANDROID_STL=c++_shared" } }
+  }
+  buildFeatures { prefab true }
+  externalNativeBuild { cmake { path "src/main/cpp/CMakeLists.txt" } }
+  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+  kotlinOptions { jvmTarget = "17" }
+}
+dependencies { implementation "com.google.oboe:oboe:1.9.0" }

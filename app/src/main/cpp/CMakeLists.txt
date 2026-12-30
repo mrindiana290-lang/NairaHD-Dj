@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(dj CXX)
+set(CMAKE_CXX_STANDARD 17)
+find_package(oboe REQUIRED CONFIG)
+add_library(dj SHARED jni.cpp)
+target_compile_options(dj PRIVATE -O3)
+target_link_libraries(dj oboe::oboe)
