@@ -141,3 +141,38 @@ class Jog(c: Context, private val d: Int, private val color: Int) : View(c) {
         return true
     }
 }
+
+/** Six seconds around the playhead with beat lines; matched tempos give matched spacing. */
+class Scroll(c: Context, private val d: Int, private val color: Int) : View(c) {
+    var peaks = FloatArray(0)
+    private val p = brush()
+    override fun onDraw(c: Canvas) {
+        c.drawColor(0xFF141418.toInt())
+        postInvalidateDelayed(16)
+        if (peaks.isEmpty()) return
+        val g = Native.grid(d)
+        val t = Native.seconds(d) - if (Native.playing(d)) Native.delayMs / 1000.0 else 0.0
+        val span = 6.0 * Native.rate(d)
+        val scale = width / span
+        fun x(s: Double) = (width / 2 + (s - t) * scale).toFloat()
+        p.color = color
+        val mid = height / 2f
+        for (i in max(0, ((t - span / 2) * 100).toInt())..min(peaks.size - 1, ((t + span / 2) * 100).toInt())) {
+            val h = peaks[i] * mid
+            c.drawRect(x(i / 100.0), mid - h, x(i / 100.0) + (scale / 100).toFloat() + 1, mid + h, p)
+        }
+        if (g[0] > 0) {
+            val beat = 60 / g[0]
+            var k = ceil((t - span / 2 - g[1]) / beat).toInt()
+            while (g[1] + k * beat < t + span / 2) {
+                val one = k.mod(4) == 0
+                p.color = if (one) Color.WHITE else 0x88FFFFFF.toInt()
+                val at = x(g[1] + k * beat)
+                c.drawRect(at, 0f, at + if (one) 5f else 2f, height.toFloat(), p)
+                k++
+            }
+        }
+        p.color = Color.RED
+        c.drawRect(width / 2f - 2, 0f, width / 2f + 2, height.toFloat(), p)
+    }
+}

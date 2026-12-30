@@ -34,3 +34,8 @@ latency calibration, headphone cue, background playback, splash.
 BPM range 85-175, constant tempo only; beats are aligned, not downbeats.
 Bluetooth delay cannot be removed in software. A later delay setting can only
 shift visuals to match what you hear. Ordinary Bluetooth gives no separate cue output.
+
+## Windows version (desktop/)
+Run the "Build Windows" GitHub action, or: cmake -S desktop -B out && cmake --build out --config Release
+Drop songs on a deck, or pick one and press LOAD A / LOAD B. Shift-click a hot cue to clear it.
+JUCE has its own licence; check it before distributing.

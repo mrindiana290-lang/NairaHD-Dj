@@ -33,5 +33,9 @@ int main() {
     d.fxType = 0; printf("6 effects stay in range: %s\n", ok ? "yes" : "NO");
     double a = d.pos; d.roll = 0.25f; run(2); d.roll = 0; run(1); printf("roll slip error: %.0f samples\n", d.pos - a - 3*48000.0);
     d.spin = true; run(3); printf("backspin stops deck: %s\n", d.playing ? "NO" : "yes"); }
+  { Deck& d = e.deck[0]; d.loop(0); d.seek = 500000; run(1); d.held = true; d.scratch = 500000; std::vector<float> o(32);
+    double lo = 9, hi = -9, t = 500000; for (int i = 0; i < 3000; i++) { if (i % 50 == 0) d.scratch = (t += 800); double a = d.pos; e.render(o.data(), 16, 48000); double v = (d.pos - a)/16; if (i > 1500) { lo = std::min(lo, v); hi = std::max(hi, v); } }
+    printf("scratch speed at 1x stays %.2f to %.2f\n", lo, hi); d.held = false;
+    d.seek = d.track.frames() - 100; d.playing = true; run(1); printf("end of track: pos %.0f, playing %d\n", d.pos.load(), (int)d.playing); }
   printf("low kill at 60 Hz: %.1f dB\n", 20*std::log10(tone(60,0)/tone(60,1)));
 }

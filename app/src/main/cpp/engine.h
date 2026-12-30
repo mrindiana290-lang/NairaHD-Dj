@@ -53,8 +53,10 @@ struct Deck {
   void loopScale(double f) { double a = loopA; if (a < 0) return; double len = (loopB - a)*f; if (len > 1000) loopB = a + len; }
   double cur = 0, prev = 0; int gk = 0; bool engaged = false; // key-lock grain heads
   float read(double q, int c) const {
-    if (q < 0) q = 0; size_t n = (size_t)q; if (n + 1 >= track.frames()) return 0;
-    float a = track.pcm[n*2+c], b = track.pcm[n*2+2+c]; return (a + (b-a)*(float)(q-n)) / 32768.f; }
+    if (q < 0) q = 0; size_t n = (size_t)q; if (n + 2 >= track.frames()) return 0;
+    float a = track.pcm[(n ? n-1 : 0)*2+c], b = track.pcm[n*2+c], d = track.pcm[n*2+2+c], e = track.pcm[n*2+4+c], f = (float)(q-n);
+    return (b + 0.5f*f*(d - a + f*(2*a - 5*b + 4*d - e + f*(3*(b - d) + e - a)))) / 32768.f; }
+  double soft = 0; bool wasTouch = false;
   // Start of the next grain: the offset near p that best continues from 'from'.
   double match(double from, double p, double base) const {
     double best = -1e30, at = p;
@@ -96,7 +98,10 @@ struct Deck {
       for (int j = 0; j < 4; j++) g[j] += (target[j] - g[j]) * 0.004f;
       bool live = on || touch || g[0] >= 0.0001f;
       if (live) tail = outSr*4; else if (tail <= 0) break; else tail--;
-      if (touch) step = std::clamp((scratch - p)*0.003, -8.0, 8.0);
+      float hush = 1;
+      if (touch) { double a = 1/(0.012*outSr); if (!wasTouch) soft = p;
+        soft += (scratch - soft)*a; step = std::clamp((soft - p)*a, -8.0, 8.0); hush = std::min(1.0, std::fabs(step)*10); }
+      wasTouch = touch;
       if (!touch && la >= 0 && p >= lb) p = la + std::fmod(p - la, lb - la);
       // Beat roll: repeat a slice, then resume where the track would have been.
       double rl = rb*beatLen();
@@ -110,7 +115,7 @@ struct Deck {
         step = spinV*base; spinV *= 1 - 1/(0.35f*outSr);
         if (spinV > -0.2f) { playing = on = false; spin = false; spinV = 0; }
       }
-      size_t n = (size_t)p; if (n + 1 >= track.frames()) { playing = on = false; live = false; n = 0; }
+      size_t n = (size_t)p; if (n + 1 >= track.frames()) { playing = on = false; g[0] = 0; p = 0; pos = 0; return; }
       bool kl = keylock && on && !touch && !spin;
       if (kl) {
         if (!engaged) { cur = p; gk = 0; engaged = true; }
@@ -126,7 +131,7 @@ struct Deck {
         float v3 = y - ic2[c], v1 = a1*ic1[c] + a2*v3, v2 = ic2[c] + a2*ic1[c] + a3*v3;
         ic1[c] = 2*v1 - ic1[c]; ic2[c] = 2*v2 - ic2[c];
         if (f < -0.02f) y = v2; else if (f > 0.02f) y = y - k*v1 - v2;
-        float e = delay[((w + ring - d) % ring)*2 + c], dry = fx.run(y*g[0], c, amt);
+        float e = delay[((w + ring - d) % ring)*2 + c], dry = fx.run(y*g[0]*hush, c, amt);
         delay[w*2+c] = dry*wet + e*0.5f;
         out[i*2+c] += dry + e;
       }

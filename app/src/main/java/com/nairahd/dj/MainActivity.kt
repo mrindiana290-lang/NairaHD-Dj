@@ -30,12 +30,17 @@ object Native {
     external fun peaks(d: Int, n: Int): FloatArray
     external fun length(d: Int): Double
     external fun seconds(d: Int): Double
+    external fun unload(d: Int)
+    external fun grid(d: Int): DoubleArray
 }
 
 class MainActivity : Activity() {
     private val titles = arrayOfNulls<TextView>(2)
     private val bpms = arrayOfNulls<TextView>(2)
     private val waves = arrayOfNulls<Wave>(2)
+    private val scrolls = arrayOfNulls<Scroll>(2)
+    private val jobs = List(2) { java.util.concurrent.Executors.newSingleThreadExecutor() }
+    private val latest = java.util.concurrent.atomic.AtomicIntegerArray(2)
     private val pitches = arrayOfNulls<Fader>(2)
     private val plays = arrayOfNulls<TextView>(2)
     private val syncs = arrayOfNulls<TextView>(2)
@@ -73,7 +78,11 @@ class MainActivity : Activity() {
         root.addView(deck(0), tall(0, 1f))
         root.addView(centre(), tall(0, 0.85f))
         root.addView(deck(1), tall(0, 1f))
-        setContentView(root)
+        val screen = column().apply { setBackgroundColor(0xFF0B0B0D.toInt()) }
+        for (d in 0..1) scrolls[d] = Scroll(this, d, accent[d]).also {
+            screen.addView(it, wide(dp(34)).apply { bottomMargin = dp(1) }) }
+        screen.addView(root, wide(0, 1f))
+        setContentView(screen)
         registerReceiver(noisy, android.content.IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
         if (!Native.start()) toast("Could not open audio output")
         tick()
@@ -105,11 +114,11 @@ class MainActivity : Activity() {
         head.addView(pad("LOAD") { openLibrary(d) }, tall(dp(48)))
         titles[d] = text("Deck ${"AB"[d]}: load a song", 12f, accent[d]).also {
             it.ellipsize = android.text.TextUtils.TruncateAt.END; head.addView(it, tall(0, 1f)) }
-        root.addView(head, wide(dp(34)))
+        root.addView(head, wide(dp(30)))
         val strip = line()
         waves[d] = Wave(this, d, accent[d]).also { strip.addView(it, tall(0, 1f)) }
-        bpms[d] = text("---", 13f).also { strip.addView(it, tall(dp(52))) }
-        root.addView(strip, wide(dp(46)))
+        bpms[d] = text("---", 10f).also { strip.addView(it, tall(dp(52))) }
+        root.addView(strip, wide(dp(30)))
 
         val middle = line()
         val jog = Jog(this, d, accent[d])
@@ -133,13 +142,15 @@ class MainActivity : Activity() {
         val buttons = line()
         for (b in listOf(cueButton, plays[d]!!, syncs[d]!!))
             buttons.addView(b, tall(0, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
-        root.addView(buttons, wide(dp(48)))
+        root.addView(buttons, wide(dp(44)))
         val extras = line()
         extras.addView(pad("VINYL") { b -> jog.vinyl = !jog.vinyl; b.text = if (jog.vinyl) "VINYL" else "CDJ" }, tall(0, 1f))
         var locked = false
         extras.addView(pad("KEY LOCK") { b -> locked = !locked; Native.set(d, 12, if (locked) 1f else 0f)
             b.background = shape(if (locked) accent[d] else 0xFF2A2A30.toInt()) }, tall(0, 1f))
+        extras.addView(pad("◀ GRID") { Native.set(d, 26, -0.01f) }, tall(0, 1f))
         extras.addView(pad("SET 1") { Native.set(d, 25, 0f) }, tall(0, 1f))
+        extras.addView(pad("GRID ▶") { Native.set(d, 26, 0.01f) }, tall(0, 1f))
         root.addView(extras, wide(dp(24)).apply { topMargin = dp(3) })
         return root
     }
@@ -150,10 +161,11 @@ class MainActivity : Activity() {
         val tabs = line()
         fun select(n: Int) {
             panels.forEachIndexed { i, v -> v.visibility = if (i == n) View.VISIBLE else View.GONE }
-            for (i in 0 until tabs.childCount) tabs.getChildAt(i).alpha = if (i == n) 1f else 0.45f
+            for (i in 0..3) tabs.getChildAt(i).alpha = if (i == n) 1f else 0.45f
         }
         listOf("MIX", "CUES", "LOOPS", "FX").forEachIndexed { i, n ->
             tabs.addView(pad(n) { select(i) }, tall(0, 1f).apply { setMargins(dp(1), 0, dp(1), 0) }) }
+        tabs.addView(pad("⚙") { delayDialog() }, tall(dp(26)))
         root.addView(tabs, wide(dp(30)))
         panels.forEach { root.addView(it, wide(0, 1f)) }
         root.addView(Fader(this, false, 0.5f, Color.WHITE) { Native.set(0, 9, it) },
@@ -196,17 +208,21 @@ class MainActivity : Activity() {
     }
 
     private fun effects(d: Int, p: LinearLayout) {
-        val names = listOf("FX OFF", "DELAY", "REVERB", "FLANGER", "CHORUS", "PHASER", "SWEEP")
-        var fx = 0
-        row(p, listOf(pad(names[0]) { b -> fx = (fx + 1) % names.size; Native.set(d, 16, fx.toFloat()); b.text = names[fx] }))
+        val names = listOf("DELAY", "REVERB", "FLANGER", "CHORUS", "PHASER", "SWEEP")
+        var on = 0
+        val pads = mutableListOf<TextView>()
+        names.forEachIndexed { i, n -> pads.add(pad(n) {
+            on = if (on == i + 1) 0 else i + 1
+            Native.set(d, 16, on.toFloat())
+            pads.forEachIndexed { j, v -> v.background = shape(if (on == j + 1) accent[d] else 0xFF2A2A30.toInt()) }
+        }) }
+        for (i in 0..2) row(p, listOf(pads[i * 2], pads[i * 2 + 1]))
         row(p, listOf(Knob(this, "AMOUNT", 0.5f, accent[d]) { Native.set(d, 17, it) },
             Knob(this, "ECHO", 0f, accent[d]) { Native.set(d, 11, it * 0.8f) }), 1.6f)
         row(p, listOf(pad("ROLL") {}.apply { setOnTouchListener { _, e ->
             if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) Native.set(d, 18, 0.5f)
             if (e.actionMasked == android.view.MotionEvent.ACTION_UP || e.actionMasked == android.view.MotionEvent.ACTION_CANCEL) Native.set(d, 18, 0f)
             false } }, pad("SPIN") { Native.set(d, 19, 1f) }))
-        if (d == 0) row(p, listOf(pad("BT DELAY") { delayDialog() }))
-        else row(p, listOf(View(this)))
     }
 
     private fun delayDialog() {
@@ -250,30 +266,36 @@ class MainActivity : Activity() {
     override fun onDestroy() { unregisterReceiver(noisy); pauseAll(); super.onDestroy() }
 
     private fun load(d: Int, uri: Uri, name: String) {
-        if (loading[d]) return
         if (Native.playing(d)) { toast("Stop deck ${"AB"[d]} before loading"); return }
+        // Clear the old song at once; a newer pick cancels an unfinished one.
+        val token = latest.incrementAndGet(d)
         loading[d] = true
-        val shownName = name.ifEmpty {
+        Native.unload(d)
+        bpm[d] = 0.0; cue[d] = 0f; hot[d].fill(-1f)
+        waves[d]?.peaks = FloatArray(0); waves[d]?.length = 0.0; scrolls[d]?.peaks = FloatArray(0)
+        titles[d]?.text = name.ifEmpty {
             contentResolver.query(uri, arrayOf("_display_name"), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "Track" }
-        titles[d]?.text = shownName
         bpms[d]?.text = "…"
-        thread {
-            var peaks = FloatArray(0)
-            var found = 0.0
-            var error = ""
-            try { found = decode(d, uri); peaks = Native.peaks(d, 300) } catch (e: Exception) { error = "Load failed: ${e.message}" }
-            runOnUiThread {
-                loading[d] = false
-                if (error.isNotEmpty()) { toast(error); bpms[d]?.text = "---" }
-                else {
-                    bpm[d] = found; cue[d] = 0f; hot[d].fill(-1f)
-                    waves[d]?.peaks = peaks; waves[d]?.length = Native.length(d)
+        jobs[d].execute {
+            if (token != latest.get(d)) return@execute
+            try {
+                val found = decode(d, uri, token)
+                val peaks = Native.peaks(d, 300)
+                val detail = Native.peaks(d, maxOf(1, (Native.grid(d)[2] * 100).toInt()))
+                getSharedPreferences("bpm", MODE_PRIVATE).edit().putFloat(uri.toString(), found.toFloat()).apply()
+                runOnUiThread {
+                    if (token == latest.get(d)) {
+                        loading[d] = false; bpm[d] = found
+                        waves[d]?.peaks = peaks; waves[d]?.length = Native.length(d); scrolls[d]?.peaks = detail
+                    }
                 }
+            } catch (e: Exception) {
+                runOnUiThread { if (token == latest.get(d)) { loading[d] = false; bpms[d]?.text = "---"; toast("Load failed: ${e.message}") } }
             }
         }
     }
 
-    private fun decode(d: Int, uri: Uri): Double {
+    private fun decode(d: Int, uri: Uri, token: Int): Double {
         val ex = MediaExtractor()
         ex.setDataSource(this, uri, null)
         val track = (0 until ex.trackCount).first {
@@ -291,6 +313,7 @@ class MainActivity : Activity() {
             var total = 0L
             Native.begin(d)
             while (true) {
+                check(token == latest.get(d)) { "replaced" }
                 while (!inputDone) {
                     val i = codec.dequeueInputBuffer(0)
                     if (i < 0) break
