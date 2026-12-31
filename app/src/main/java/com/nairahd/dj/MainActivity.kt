@@ -44,6 +44,7 @@ class MainActivity : Activity() {
     private val jobs = List(2) { java.util.concurrent.Executors.newSingleThreadExecutor() }
     private val latest = java.util.concurrent.atomic.AtomicIntegerArray(2)
     private val pitches = arrayOfNulls<Fader>(2)
+    private val resets = Array(2) { mutableListOf<View>() }
     private val plays = arrayOfNulls<TextView>(2)
     private val syncs = arrayOfNulls<TextView>(2)
     private val loading = BooleanArray(2)
@@ -104,6 +105,8 @@ class MainActivity : Activity() {
         for (d in 0..1) {
             val r = Native.rate(d)
             if (bpm[d] > 0 && !loading[d]) bpms[d]?.text = "%.1f\n%+.1f%%".format(bpm[d] * r, (r - 1) * 100)
+            resets[d].forEach { it.visibility = if (Math.abs(r - 1) > 0.0005f) View.VISIBLE else View.INVISIBLE }
+            if (loading[d]) synced[d] = false
             pitches[d]?.v = 0.5f + (r - 1) / 0.16f
             plays[d]?.text = if (Native.playing(d)) "❚❚" else "▶"
             syncs[d]?.background = shape(if (synced[d]) accent[d] else 0xFF2A2A30.toInt())
@@ -139,6 +142,7 @@ class MainActivity : Activity() {
         side.addView(pitches[d], wide(0, 1f))
         side.addView(pad("RESET") { synced[d] = false; Native.set(d, 24, 0f) }, wide(dp(24)))
         side.addView(pad("GLIDE") { synced[d] = false; Native.set(d, 23, 0f) }, wide(dp(24)).apply { topMargin = dp(3) })
+        for (i in 1 until side.childCount) resets[d].add(side.getChildAt(i))
         val area = column()
         area.addView(jog, wide(0, 1f))
         val under = line()
@@ -148,7 +152,8 @@ class MainActivity : Activity() {
         area.addView(under, wide(dp(26)))
         val scratches = column()
         listOf("BABY", "STAB", "CHIRP", "TRANS").forEachIndexed { i, n ->
-            scratches.addView(holdPad(n, d, 28, i + 1f), wide(0, 1f).apply { topMargin = dp(2) }) }
+            scratches.addView(holdPad(n, d, 28, i + 1f).apply { textSize = 9f; setTextColor(accent[d]); background = shape(0xFF151518.toInt()) },
+                wide(0, 1f).apply { topMargin = dp(8) }) }
         val parts = listOf(side to tall(dp(36)), area to tall(0, 1f), scratches to tall(dp(42)))
         for ((v, size) in if (d == 0) parts else parts.reversed()) middle.addView(v, size)
         root.addView(middle, wide(0, 1f))
@@ -156,7 +161,7 @@ class MainActivity : Activity() {
         val cueButton = pad("CUE") {
             if (Native.playing(d)) { Native.set(d, 0, 0f); Native.set(d, 8, cue[d]) }
             else cue[d] = Native.position(d).toFloat() }
-        plays[d] = pad("▶") { if (Native.playing(d)) Native.set(d, 0, 0f) else if (focus()) Native.set(d, 0, 1f) }
+        plays[d] = pad("▶") { if (Native.playing(d)) Native.set(d, 0, 0f) else { focus(); Native.set(d, 0, 1f) } }
         syncs[d] = pad("SYNC") {
             synced[d] = !synced[d]; if (synced[d]) synced[1 - d] = false
             Native.set(d, 7, if (synced[d]) 1f else 0f) }
@@ -164,11 +169,6 @@ class MainActivity : Activity() {
         for (b in listOf(cueButton, plays[d]!!, syncs[d]!!))
             buttons.addView(b, tall(0, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
         root.addView(buttons, wide(dp(44)))
-        val extras = line()
-        extras.addView(pad("◀ GRID") { Native.set(d, 26, -0.01f) }, tall(0, 1f))
-        extras.addView(pad("SET 1") { Native.set(d, 25, 0f) }, tall(0, 1f))
-        extras.addView(pad("GRID ▶") { Native.set(d, 26, 0.01f) }, tall(0, 1f))
-        root.addView(extras, wide(dp(24)).apply { topMargin = dp(3) })
         return root
     }
 
@@ -222,6 +222,7 @@ class MainActivity : Activity() {
         row(p, listOf(pad("IN") { set(20, 0f) }, pad("OUT") { set(21, 0f) }))
         row(p, listOf(pad("½") { set(22, 0.5f) }, pad("2×") { set(22, 2f) }))
         row(p, listOf(pad("EXIT") { set(10, 0f) }))
+        row(p, listOf(pad("◀ GRID") { set(26, -0.01f) }, pad("SET 1") { set(25, 0f) }, pad("GRID ▶") { set(26, 0.01f) }))
     }
 
     private fun effects(d: Int, p: LinearLayout) {
@@ -269,7 +270,7 @@ class MainActivity : Activity() {
     // Calls and other players pause both decks; so does unplugging headphones.
     private val focusRequest by lazy {
         AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setOnAudioFocusChangeListener { if (it < 0) pauseAll() }.build()
+            .setWillPauseWhenDucked(true).setOnAudioFocusChangeListener { }.build()
     }
     private fun focus() = (getSystemService(AUDIO_SERVICE) as AudioManager)
         .requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
@@ -288,7 +289,7 @@ class MainActivity : Activity() {
         waves[d]?.peaks = FloatArray(0); waves[d]?.length = 0.0; scrolls[d]?.peaks = FloatArray(0)
         titles[d]?.text = name.ifEmpty {
             contentResolver.query(uri, arrayOf("_display_name"), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "Track" }
-        loaded[d] = null
+        loaded[d] = null; synced[d] = false
         val twin = loaded[1 - d]
         if (twin != null && twin.first == uri.toString() && !loading[1 - d]) {
             Native.copy(1 - d, d); loading[d] = false; loaded[d] = twin; bpm[d] = bpm[1 - d]
@@ -324,7 +325,6 @@ class MainActivity : Activity() {
         val format = ex.getTrackFormat(track)
         val codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
         try {
-            format.setInteger("operating-rate", 32767)
             codec.configure(format, null, null, 0); codec.start()
             var rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)

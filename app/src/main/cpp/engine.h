@@ -13,27 +13,32 @@ struct Track { std::vector<int16_t> pcm; int sr = 48000; double bpm = 0, first =
 
 // Fourier tempogram over the onset envelope (first 120 s), 85-175 BPM.
 inline void analyse(Track& t) {
-  const int hop = 256; size_t n = std::min(t.frames(), (size_t)t.sr * 120) / hop;
+  const int hop = 256; size_t n = t.frames() / hop;
   std::vector<float> o(n); float lp = 0, pl = 0, ph = 0;
   for (size_t i = 0; i < n; i++) { float el = 0, eh = 0;
     for (int k = 0; k < hop; k++) { float s = t.pcm[(i*hop+k)*2] / 32768.f; lp += 0.02f*(s - lp); el += lp*lp; eh += (s-lp)*(s-lp); }
     float l = std::log(1 + 1000*el/hop), h = std::log(1 + 1000*eh/hop);
     o[i] = 1.5f*std::max(0.f, l - pl) + std::max(0.f, h - ph); pl = l; ph = h; }
-  double best = 0;
-  for (int pass = 0; pass < 2; pass++) {
-  double from = pass ? t.bpm - 0.2 : 85, to = pass ? t.bpm + 0.2 : 175, inc = pass ? 0.005 : 0.2;
-  for (double bpm = from; bpm <= to; bpm += inc) {
-    double period = 60.0 * t.sr / bpm / hop, w = 2*PI/period;
-    double cr = std::cos(w), ci = -std::sin(w), pr = 1, pi = 0, re = 0, im = 0;
-    for (float v : o) { re += v*pr; im += v*pi; double x = pr*cr - pi*ci; pi = pr*ci + pi*cr; pr = x; }
-    double m = re*re + im*im;
-    if (m > best) { best = m; t.bpm = bpm;
-      double i0 = std::fmod(-std::atan2(im, re)/w + period, period);
-      t.first = i0 * hop; }
-  } }
+  const double fps = (double)t.sr / hop; const int maxLag = (int)(fps*60*4/70) + 2;
+  if (n < (size_t)maxLag*2) return;
+  double mean = 0; for (float v : o) mean += v; mean /= n;
+  std::vector<double> ac(maxLag, 0);
+  for (int L = 1; L < maxLag; L++) { double s = 0; for (size_t i = L; i < n; i++) s += (o[i]-mean)*(o[i-L]-mean); ac[L] = s/(n-L); }
+  auto at = [&](double L) { int a = (int)L; double f = L - a; // strongest value near the lag
+    double v = ac[a]*(1-f) + ac[a+1]*f; return std::max(0.0, v); };
+  double rough = 120, best = -1;
+  for (double b = 70; b <= 180; b += 0.1) { double P = fps*60/b, w = std::log2(b/115)/0.8;
+    double s = (at(P) + at(2*P) + at(std::min(4*P, maxLag - 2.0)) + 0.5*at(P/2)) * std::exp(-0.5*w*w);
+    if (s > best) { best = s; rough = b; } }
+  std::vector<float> wide(o); for (size_t i = 1; i + 1 < n; i++) wide[i] = std::max({o[i], 0.6f*o[i-1], 0.6f*o[i+1]});
+  best = -1;
+  for (double b = rough - 0.6; b <= rough + 0.6; b += 0.01) { double P = fps*60/b;
+    for (double off = 0; off < P; off += 1) { double s = 0; int c = 0;
+      for (double x = off; x + 1 < n; x += P) { s += wide[(size_t)(x + 0.5)]; c++; }
+      if (s/c > best) { best = s/c; t.bpm = b; t.first = off*hop + hop/2; } } }
   // Downbeat guess: the beat of four carrying the most bass.
   double beat = 60.0*t.sr/t.bpm, sum[4]{}; if (t.bpm <= 0) return;
-  for (int b = 0; b < 128; b++) { size_t at = (size_t)(t.first + b*beat); if (at + 4800 >= t.frames()) break; float lp = 0;
+  for (int b = 0; ; b++) { size_t at = (size_t)(t.first + b*beat); if (at + 4800 >= t.frames()) break; float lp = 0;
     for (int i = 0; i < 4800; i++) { lp += 0.02f*(t.pcm[(at+i)*2]/32768.f - lp); sum[b%4] += lp*lp; } }
   t.down = t.first + (std::max_element(sum, sum+4) - sum)*beat;
 }
@@ -47,7 +52,7 @@ struct Deck {
   std::atomic<bool> keylock{true}, held{false};
   std::atomic<double> scratch{0};
   Fx fx; std::atomic<int> fxType{0}; std::atomic<float> fxAmt{0.5f}, roll{0};
-  std::atomic<bool> spin{false}, glide{false}; bool aligned = false;
+  std::atomic<bool> spin{false}, glide{false}; bool aligned = false, free = false;
   double mark = -1, slip = 0, rollA = 0; bool rolling = false; float spinV = 0;
   void loopIn() { mark = pos; }
   void loopOut() { double b = pos; if (mark >= 0 && b - mark > 1000) { loopA = -1; loopB = b; loopA = mark; } }
@@ -62,11 +67,14 @@ struct Deck {
   double st = 0, anchor = 0; int wasSc = 0; float gs = 1;
   // Start of the next grain: the offset near p that best continues from 'from'.
   double match(double from, double p, double base) const {
-    double best = -1e30, at = p;
-    for (int o = -512; o <= 512; o += 4) { double s = 0;
-      for (int i = 0; i < 512; i += 4) s += read(from + i*base, 0) * read(p + o + i*base, 0);
-      if (s > best) { best = s; at = p + o; } }
-    return at; }
+    auto score = [&](double o) { double s = 0, e = 1e-9;
+      for (int i = 0; i < 768; i += 4) { double a = read(from + i*base, 0) + read(from + i*base, 1), b = read(p+o + i*base, 0) + read(p+o + i*base, 1);
+        s += a*b; e += b*b; }
+      return s/std::sqrt(e) - std::fabs(o)*1e-7; };
+    double best = -1e30; int at = 0;
+    for (int o = -512; o <= 512; o += 4) { double s = score(o); if (s > best) { best = s; at = o; } }
+    for (int o = at - 3, c = at; o <= c + 3; o++) { double s = score(o); if (s > best) { best = s; at = o; } }
+    return p + at; }
   std::vector<float> delay = std::vector<float>(192000, 0.f); size_t w = 0; int tail = 0;
   // Beat loop from the current beat; beats <= 0 exits.
   void loop(double beats) {
@@ -75,7 +83,7 @@ struct Deck {
     loopB = a + beats*len; loopA = a; }
   float lp[2]{}, hp[2]{}, ic1[2]{}, ic2[2]{}, g[4]{0,1,1,1};
 
-  void load(Track&& t) { std::lock_guard<std::mutex> l(lock); playing = false; track = std::move(t); pos = 0; seek = -1; loopA = -1; mark = -1; rolling = false; spin = false; spinV = 0; pattern = 0; wasSc = 0; shift = 0; fx.clear(); std::fill(delay.begin(), delay.end(), 0.f); }
+  void load(Track&& t) { std::lock_guard<std::mutex> l(lock); playing = false; track = std::move(t); pos = 0; seek = -1; loopA = -1; mark = -1; rolling = false; spin = false; spinV = 0; pattern = 0; wasSc = 0; shift = 0; rate = 1; sync = false; glide = false; free = false; fx.clear(); std::fill(delay.begin(), delay.end(), 0.f); }
   double beatLen() const { return track.bpm > 0 ? 60.0*track.sr/track.bpm : 0; }
 
   // Adds into out. Never blocks or allocates.
@@ -158,7 +166,7 @@ struct Deck {
 };
 
 struct Engine {
-  Deck deck[2]; std::atomic<float> xfade{0.5f};
+  Deck deck[2]; std::atomic<float> xfade{0.5f}; float limit = 1;
   // SYNC stays on: follows the other deck's tempo, lines up bars on start, then holds the beat.
   void applySync(int i) {
     Deck &me = deck[i], &m = deck[1-i];
@@ -168,20 +176,30 @@ struct Engine {
     while (r > 1.5) r /= 2; while (r < 0.67) r *= 2;
     me.rate = (float)r; me.glide = false;
     if (!me.playing) { me.aligned = false; return; }
+    if (m.held || m.roll > 0) { if (me.aligned) me.free = true; return; }
     if (!m.playing || me.held || me.roll > 0 || me.seek >= 0 || std::fabs(me.bend) > 0.005f) return;
+    if (m.pattern || m.spin || m.shift != 0 || me.pattern) { if (me.aligned) me.free = true; }
+    if (!me.aligned) me.free = false;
+    if (me.free) return;
     double n = me.aligned ? 1 : 4, len = n*me.beatLen();
     double x = (m.pos - m.track.down)/(n*m.beatLen()), y = (me.pos - me.track.down)/len;
     double d = (x - std::floor(x)) - (y - std::floor(y)); d -= std::round(d);
-    if (!me.aligned || std::fabs(d) > 0.2) { double np = me.pos + d*len; if (np < 0) np += len; me.pos = np; me.aligned = true; }
+    if (me.aligned && me.track.pcm.size() == m.track.pcm.size() && me.track.bpm == m.track.bpm && std::fabs(me.pos - m.pos) < 2000) {
+      me.pos = m.pos.load(); me.cur = m.cur; me.prev = m.prev; me.gk = m.gk; me.engaged = m.engaged; return; }
+    if (!me.aligned || std::fabs(d*me.beatLen()) < 64) { // snap: no phasing between copies
+      double np = me.pos + d*len; if (np < 0) np += len; me.pos = np; me.aligned = true; }
     else me.rate = (float)(r*(1 + std::clamp(d*0.5, -0.01, 0.01)));
   }
   void render(float* out, int frames, int sr) {
     for (int i = 0; i < 2; i++) if (deck[i].sync) applySync(i);
     std::fill(out, out + frames*2, 0.f);
     float x = xfade;
-    deck[0].render(out, frames, sr, std::cos(x*PI/2));
-    deck[1].render(out, frames, sr, std::sin(x*PI/2));
-    for (int i = 0; i < frames*2; i++) { float v = out[i], m = std::fabs(v); // soft clip above 0.8
-      if (m > 0.8f) out[i] = std::copysign(0.8f + 0.2f*std::tanh((m-0.8f)/0.2f), v); }
+    deck[0].render(out, frames, sr, std::min(1.f, 2*(1 - x)));
+    deck[1].render(out, frames, sr, std::min(1.f, 2*x));
+    for (int i = 0; i < frames; i++) {
+      float l = out[i*2], r = out[i*2+1], peak = std::max(std::fabs(l), std::fabs(r));
+      float need = peak > 0.98f ? 0.98f/peak : 1.f;
+      limit = need < limit ? need : limit + (need - limit)/(0.2f*sr);
+      out[i*2] = l*limit; out[i*2+1] = r*limit; }
   }
 };

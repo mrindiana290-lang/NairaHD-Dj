@@ -7,7 +7,8 @@ struct Out : oboe::AudioStreamDataCallback, oboe::AudioStreamErrorCallback {
   std::shared_ptr<oboe::AudioStream> s;
   bool start() {
     oboe::AudioStreamBuilder b;
-    b.setPerformanceMode(oboe::PerformanceMode::LowLatency)->setSharingMode(oboe::SharingMode::Exclusive)
+    b.setPerformanceMode(oboe::PerformanceMode::LowLatency)->setSharingMode(oboe::SharingMode::Shared)
+     ->setUsage(oboe::Usage::Media)->setContentType(oboe::ContentType::Music)
      ->setFormat(oboe::AudioFormat::Float)->setChannelCount(2)->setSampleRate(48000)
      ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::High)
      ->setDataCallback(this)->setErrorCallback(this);
@@ -17,7 +18,7 @@ struct Out : oboe::AudioStreamDataCallback, oboe::AudioStreamErrorCallback {
     engine.render(static_cast<float*>(data), n, st->getSampleRate()); return oboe::DataCallbackResult::Continue; }
   // Device unplugged or Bluetooth dropped: pause, then reopen on the new route.
   void onErrorAfterClose(oboe::AudioStream*, oboe::Result) override {
-    for (auto& d : engine.deck) d.playing = false; start(); }
+    start(); }
 } out;
 #define FN(r, name) extern "C" JNIEXPORT r JNICALL Java_com_nairahd_dj_Native_##name
 FN(jboolean, start)(JNIEnv*, jobject) { return out.s ? true : out.start(); }

@@ -43,5 +43,19 @@ int main() {
     printf("same song synced: gap %.2f samples\n", gap);
     double a = s.deck[0].pos; s.deck[0].pattern = 1; go(100); s.deck[0].pattern = 0; go(100);
     printf("scratch pad slip error: %.0f samples\n", s.deck[0].pos - a - 96000.0); }
+  for (double b : {90.0, 101.0, 140.0}) { // half-beat and 3-3-2 kicks, the pattern that fooled it
+    Track t; t.pcm.assign(44100*2*150, 0); t.sr = 44100; double beat = 60*44100/b;
+    auto hit = [&](double at, double amp) { for (int k = 0; k < 2500 && (size_t)at + k < t.frames(); k++) t.pcm[((size_t)at+k)*2] += (int16_t)(amp*std::sin(k*0.012)*std::exp(-k/600.0)); };
+    for (int q = 0; q < 200; q++) { double s = q*beat; if (s > 44100*148) break; hit(s, 12000); hit(s + beat/2, 7000); if (q % 2 == 0) { hit(s + beat*0.75, 8000); hit(s + beat*1.5, 8000); } }
+    analyse(t); printf("syncopated %.0f BPM read as %.2f\n", b, t.bpm); }
+  { Engine s; for (int i = 0; i < 2; i++) s.deck[i].load(clicks(126, 0.2)); std::vector<float> o(960); auto go = [&](int c) { while (c--) s.render(o.data(), 480, 48000); };
+    s.deck[0].playing = true; s.deck[1].playing = true; s.deck[1].sync = true; go(200);
+    double a = s.deck[1].pos; s.deck[0].held = true; s.deck[0].scratch = 1000; go(100); s.deck[0].held = false; go(100);
+    printf("other deck moved off course by %.0f samples during scratch\n", s.deck[1].pos - a - 96000.0); }
+  { Engine s; Track t; t.sr = 48000; t.pcm.resize(48000*2*8); for (size_t i = 0; i < t.frames(); i++) { double v = 0; for (double f : {110.0, 277.0, 440.0, 659.0}) v += std::sin(2*PI*f*i/48000); t.pcm[i*2] = t.pcm[i*2+1] = 4000*v; }
+    s.deck[0].load(std::move(t)); s.deck[0].rate = 1.06f; s.deck[0].playing = true; std::vector<float> o(9600), all; for (int i = 0; i < 50; i++) { s.render(o.data(), 4800, 48000); all.insert(all.end(), o.begin(), o.end()); }
+    double lo = 9, hi = 0; for (size_t a = 48000; a + 9600 < all.size(); a += 9600) { double e = 0; for (size_t k = a; k < a + 9600; k++) e += all[k]*all[k]; e = std::sqrt(e/9600); lo = std::min(lo, e); hi = std::max(hi, e); }
+    double peak = 0; for (float v : all) peak = std::max(peak, (double)std::fabs(v));
+    printf("key lock level wobble %.2f dB, centre-fader peak %.2f (source %.2f)\n", 20*std::log10(hi/lo), peak, 16000/32768.0); }
   printf("low kill at 60 Hz: %.1f dB\n", 20*std::log10(tone(60,0)/tone(60,1)));
 }
