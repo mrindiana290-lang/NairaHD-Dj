@@ -23,6 +23,10 @@ object Native {
     external fun begin(d: Int)
     external fun append(d: Int, pcm: ShortArray, n: Int)
     external fun finish(d: Int, sampleRate: Int): Double
+    external fun measure(slot: Int, sampleRate: Int): DoubleArray
+    external fun open(d: Int, sampleRate: Int, frames: Int, bpm: Double, first: Double, down: Double, start: Double): Int
+    external fun write(d: Int, gen: Int, offset: Int, pcm: ShortArray, n: Int)
+    external fun setGrid(d: Int, bpm: Double, first: Double, down: Double, start: Double)
     external fun set(d: Int, p: Int, v: Float)
     external fun playing(d: Int): Boolean
     external fun rate(d: Int): Float
@@ -41,6 +45,7 @@ class MainActivity : Activity() {
     private val waves = arrayOfNulls<Wave>(2)
     private val scrolls = arrayOfNulls<Scroll>(2)
     private val loaded = arrayOfNulls<Triple<String, FloatArray, FloatArray>>(2)
+    private val current = arrayOfNulls<String>(2)
     private val jobs = List(2) { java.util.concurrent.Executors.newSingleThreadExecutor() }
     private val latest = java.util.concurrent.atomic.AtomicIntegerArray(2)
     private val pitches = arrayOfNulls<Fader>(2)
@@ -222,7 +227,9 @@ class MainActivity : Activity() {
         row(p, listOf(pad("IN") { set(20, 0f) }, pad("OUT") { set(21, 0f) }))
         row(p, listOf(pad("½") { set(22, 0.5f) }, pad("2×") { set(22, 2f) }))
         row(p, listOf(pad("EXIT") { set(10, 0f) }))
-        row(p, listOf(pad("◀ GRID") { set(26, -0.01f) }, pad("SET 1") { set(25, 0f) }, pad("GRID ▶") { set(26, 0.01f) }))
+        row(p, listOf(pad("◀ GRID") { set(26, -0.01f); saveGrid(d) },
+            pad("SET 1") { set(25, 0f); cue[d] = Native.position(d).toFloat(); saveGrid(d) },
+            pad("GRID ▶") { set(26, 0.01f); saveGrid(d) }))
     }
 
     private fun effects(d: Int, p: LinearLayout) {
@@ -263,6 +270,7 @@ class MainActivity : Activity() {
         else Library.show(this, d, { browse(d) }) { uri, title -> load(d, uri, title) }
     }
     override fun onRequestPermissionsResult(d: Int, p: Array<out String>, granted: IntArray) {
+        if (d > 1) return
         if (granted.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) openLibrary(d) else browse(d)
     }
 
@@ -289,81 +297,68 @@ class MainActivity : Activity() {
         waves[d]?.peaks = FloatArray(0); waves[d]?.length = 0.0; scrolls[d]?.peaks = FloatArray(0)
         titles[d]?.text = name.ifEmpty {
             contentResolver.query(uri, arrayOf("_display_name"), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "Track" }
-        loaded[d] = null; synced[d] = false
+        loaded[d] = null; synced[d] = false; current[d] = uri.toString()
+        java.io.File(filesDir, "pcm").deleteRecursively()
         val twin = loaded[1 - d]
         if (twin != null && twin.first == uri.toString() && !loading[1 - d]) {
-            Native.copy(1 - d, d); loading[d] = false; loaded[d] = twin; bpm[d] = bpm[1 - d]
+            Native.copy(1 - d, d); cue[d] = Native.position(d).toFloat(); loading[d] = false; loaded[d] = twin; bpm[d] = bpm[1 - d]
             waves[d]?.peaks = twin.second; waves[d]?.length = Native.length(d); scrolls[d]?.peaks = twin.third
             return
         }
         bpms[d]?.text = "…"
+        val key = uri.toString()
         jobs[d].execute {
             if (token != latest.get(d)) return@execute
             try {
-                val found = decode(d, uri, token)
-                val peaks = Native.peaks(d, 300)
-                val detail = Native.peaks(d, maxOf(1, (Native.grid(d)[2] * 100).toInt()))
-                getSharedPreferences("bpm", MODE_PRIVATE).edit().putFloat(uri.toString(), found.toFloat()).apply()
-                runOnUiThread {
-                    if (token == latest.get(d)) {
-                        loading[d] = false; bpm[d] = found; loaded[d] = Triple(uri.toString(), peaks, detail)
-                        waves[d]?.peaks = peaks; waves[d]?.length = Native.length(d); scrolls[d]?.peaks = detail
+                val known = Analysis.get(this, key)
+                var rate = 0
+                var gen = -1
+                var at = 0
+                var drawn = 0L
+                if (known == null) Native.begin(d)
+                Decoder.run(this, uri) { pcm, sr, micros ->
+                    if (token != latest.get(d)) false else {
+                        rate = sr
+                        if (known == null) Native.append(d, pcm, pcm.size)
+                        else {
+                            if (gen < 0) gen = Native.open(d, sr, (micros * sr / 1_000_000L).toInt(), known[0], known[1], known[2], known[3])
+                            Native.write(d, gen, at, pcm, pcm.size)
+                            at += pcm.size / 2
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (now - drawn > 1500 && at > sr) { drawn = now; show(d, token, key, false) }
+                        }
+                        true
                     }
                 }
+                check(token == latest.get(d)) { "replaced" }
+                if (known == null) {
+                    Native.finish(d, rate)
+                    val g = Native.grid(d)
+                    Analysis.put(this, key, g[0], g[3], g[1], g[4])
+                }
+                show(d, token, key, true)
             } catch (e: Exception) {
                 runOnUiThread { if (token == latest.get(d)) { loading[d] = false; bpms[d]?.text = "---"; toast("Load failed: ${e.message}") } }
             }
         }
     }
 
-    private fun decode(d: Int, uri: Uri, token: Int): Double {
-        val ex = MediaExtractor()
-        ex.setDataSource(this, uri, null)
-        val track = (0 until ex.trackCount).first {
-            ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)!!.startsWith("audio/") }
-        ex.selectTrack(track)
-        val format = ex.getTrackFormat(track)
-        val codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
-        try {
-            codec.configure(format, null, null, 0); codec.start()
-            var rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            val meta = MediaCodec.BufferInfo()
-            var inputDone = false
-            var total = 0L
-            Native.begin(d)
-            while (true) {
-                check(token == latest.get(d)) { "replaced" }
-                while (!inputDone) {
-                    val i = codec.dequeueInputBuffer(0)
-                    if (i < 0) break
-                    else {
-                        val n = ex.readSampleData(codec.getInputBuffer(i)!!, 0)
-                        if (n < 0) { codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inputDone = true }
-                        else { codec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
-                    }
-                }
-                val o = codec.dequeueOutputBuffer(meta, 1000)
-                if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    val f = codec.outputFormat
-                    rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE); channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                    if (f.containsKey(MediaFormat.KEY_PCM_ENCODING))
-                        require(f.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_16BIT) { "unsupported PCM format" }
-                } else if (o >= 0) {
-                    val buf = codec.getOutputBuffer(o)!!
-                    buf.position(meta.offset); buf.limit(meta.offset + meta.size)
-                    val src = buf.order(ByteOrder.nativeOrder()).asShortBuffer()
-                    val frames = src.remaining() / channels
-                    val stereo = ShortArray(frames * 2)
-                    if (channels == 2) src.get(stereo) else for (k in stereo.indices) stereo[k] = src.get((k / 2) * channels + minOf(k % 2, channels - 1))
-                    total += frames
-                    require(total < rate * 900L) { "track longer than 15 minutes" }
-                    Native.append(d, stereo, stereo.size)
-                    codec.releaseOutputBuffer(o, false)
-                    if (meta.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
-                }
-            }
-            return Native.finish(d, rate)
-        } finally { codec.release(); ex.release() }
+    private fun show(d: Int, token: Int, key: String, complete: Boolean) {
+        val tempo = Native.grid(d)
+        val peaks = Native.peaks(d, 300)
+        val detail = Native.peaks(d, maxOf(1, (tempo[2] * 100).toInt()))
+        runOnUiThread {
+            if (token != latest.get(d)) return@runOnUiThread
+            if (loading[d]) { loading[d] = false; cue[d] = Native.position(d).toFloat() }
+            bpm[d] = tempo[0]
+            waves[d]?.peaks = peaks; waves[d]?.length = Native.length(d); scrolls[d]?.peaks = detail
+            if (complete) loaded[d] = Triple(key, peaks, detail)
+        }
+    }
+
+    private fun saveGrid(d: Int) {
+        val uri = current[d] ?: return
+        val g = Native.grid(d)
+        if (g[0] > 0) Analysis.put(this, uri, g[0], g[3], g[1], g[4])
     }
 }

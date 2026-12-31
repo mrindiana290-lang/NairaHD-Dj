@@ -8,7 +8,7 @@
 #include "fx.h"
 constexpr double PI = 3.14159265358979323846;
 
-struct Track { std::vector<int16_t> pcm; int sr = 48000; double bpm = 0, first = 0, down = 0;
+struct Track { std::vector<int16_t> pcm; int sr = 48000; double bpm = 0, first = 0, down = 0, start = 0;
   size_t frames() const { return pcm.size() / 2; } };
 
 // Fourier tempogram over the onset envelope (first 120 s), 85-175 BPM.
@@ -44,7 +44,7 @@ inline void analyse(Track& t) {
 }
 
 struct Deck {
-  Track track; std::mutex lock;
+  Track track; std::mutex lock, writeLock; int gen = 0; // writeLock: loader threads only
   std::atomic<bool> playing{false}, sync{false};
   std::atomic<float> rate{1}, vol{1}, low{1}, mid{1}, high{1}, filter{0}; // filter: -1 LP .. +1 HP
   std::atomic<double> pos{0}, seek{-1}, loopA{-1}, loopB{-1};
@@ -67,10 +67,11 @@ struct Deck {
   double st = 0, anchor = 0; int wasSc = 0; float gs = 1;
   // Start of the next grain: the offset near p that best continues from 'from'.
   double match(double from, double p, double base) const {
-    auto score = [&](double o) { double s = 0, e = 1e-9;
-      for (int i = 0; i < 768; i += 4) { double a = read(from + i*base, 0) + read(from + i*base, 1), b = read(p+o + i*base, 0) + read(p+o + i*base, 1);
-        s += a*b; e += b*b; }
-      return s/std::sqrt(e) - std::fabs(o)*1e-7; };
+    const long total = (long)track.frames(); const int16_t* s16 = track.pcm.data();
+    auto mono = [&](double q) { long n = (long)q; return n < 0 || n >= total ? 0.0 : (double)(s16[n*2] + s16[n*2+1]); };
+    auto score = [&](double o) { double s = 0, e = 1;
+      for (int i = 0; i < 768; i += 8) { double a = mono(from + i*base), b = mono(p + o + i*base); s += a*b; e += b*b; }
+      return s/std::sqrt(e) - std::fabs(o)*1e-3; };
     double best = -1e30; int at = 0;
     for (int o = -512; o <= 512; o += 4) { double s = score(o); if (s > best) { best = s; at = o; } }
     for (int o = at - 3, c = at; o <= c + 3; o++) { double s = score(o); if (s > best) { best = s; at = o; } }
@@ -83,7 +84,7 @@ struct Deck {
     loopB = a + beats*len; loopA = a; }
   float lp[2]{}, hp[2]{}, ic1[2]{}, ic2[2]{}, g[4]{0,1,1,1};
 
-  void load(Track&& t) { std::lock_guard<std::mutex> l(lock); playing = false; track = std::move(t); pos = 0; seek = -1; loopA = -1; mark = -1; rolling = false; spin = false; spinV = 0; pattern = 0; wasSc = 0; shift = 0; rate = 1; sync = false; glide = false; free = false; fx.clear(); std::fill(delay.begin(), delay.end(), 0.f); }
+  void load(Track&& t) { std::lock_guard<std::mutex> w(writeLock); std::lock_guard<std::mutex> l(lock); gen++; playing = false; track = std::move(t); pos = track.start; seek = -1; loopA = -1; mark = -1; rolling = false; spin = false; spinV = 0; pattern = 0; wasSc = 0; shift = 0; rate = 1; sync = false; glide = false; free = false; fx.clear(); std::fill(delay.begin(), delay.end(), 0.f); }
   double beatLen() const { return track.bpm > 0 ? 60.0*track.sr/track.bpm : 0; }
 
   // Adds into out. Never blocks or allocates.
@@ -137,7 +138,7 @@ struct Deck {
         step = spinV*base; spinV *= 1 - 1/(0.35f*outSr);
         if (spinV > -0.2f) { playing = on = false; spin = false; spinV = 0; }
       }
-      size_t n = (size_t)p; if (n + 1 >= track.frames()) { playing = on = false; g[0] = 0; p = 0; pos = 0; return; }
+      size_t n = (size_t)p; if (n + 1 >= track.frames()) { playing = on = false; g[0] = 0; pos = track.start; return; }
       bool kl = keylock && on && !touch && !spin && std::fabs(rate + bn - 1) > 0.002f;
       if (kl) {
         if (!engaged) { cur = p; gk = 0; engaged = true; }

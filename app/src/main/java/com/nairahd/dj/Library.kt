@@ -78,6 +78,10 @@ object Library {
         val top = LinearLayout(a)
         top.addView(search, LinearLayout.LayoutParams(0, -2, 2f))
         buttons.forEach { top.addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
+        top.addView(Button(a).apply { text = "ANALYSE"; setOnClickListener {
+            if (android.os.Build.VERSION.SDK_INT >= 33) a.requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 50)
+            AnalyseService.add(a, shown.map { it.uri })
+            Toast.makeText(a, "Analysing ${shown.size} listed songs. You can keep mixing.", Toast.LENGTH_LONG).show() } })
         top.addView(Button(a).apply { text = "FILES"; setOnClickListener { dialog.dismiss(); browse() } })
         top.addView(Button(a).apply { text = "✕"; setOnClickListener { dialog.dismiss() } })
         val lists = LinearLayout(a)
