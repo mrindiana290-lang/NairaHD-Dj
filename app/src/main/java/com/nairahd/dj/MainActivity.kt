@@ -35,6 +35,13 @@ object Native {
     external fun length(d: Int): Double
     external fun seconds(d: Int): Double
     external fun unload(d: Int)
+    external fun grabPad(i: Int, d: Int): Boolean
+    external fun hitPad(i: Int)
+    external fun tunePad(i: Int, semi: Int)
+    external fun copyPad(from: Int, to: Int, semi: Int)
+    external fun clearPad(i: Int)
+    external fun savePad(i: Int, path: String)
+    external fun restorePad(i: Int, path: String): Int
     external fun copy(from: Int, to: Int)
     external fun grid(d: Int): DoubleArray
 }
@@ -46,6 +53,15 @@ class MainActivity : Activity() {
     private val scrolls = arrayOfNulls<Scroll>(2)
     private val loaded = arrayOfNulls<Triple<String, FloatArray, FloatArray>>(2)
     private val current = arrayOfNulls<String>(2)
+    private var xfader: Fader? = null
+    private val automix by lazy { Automix(this,
+        { d, uri, name -> load(d, Uri.parse(uri), name) },
+        { d, uri -> current[d] == uri && !loading[d] && Native.length(d) > 0 },
+        { x -> xfader?.v = x; Native.set(0, 9, x) },
+        { d, on ->
+            synced[d] = on; if (on) synced[1 - d] = false
+            Native.set(d, if (on) 7 else 23, if (on) 1f else 0f) }) }
+    private var autoPad: TextView? = null
     private val jobs = List(2) { java.util.concurrent.Executors.newSingleThreadExecutor() }
     private val latest = java.util.concurrent.atomic.AtomicIntegerArray(2)
     private val pitches = arrayOfNulls<Fader>(2)
@@ -82,6 +98,7 @@ class MainActivity : Activity() {
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         Native.delayMs = prefs.getInt("delay", 0)
+        Native.set(0, 29, 1f + prefs.getInt("boost", 0) / 100f)
         val root = line().apply { setBackgroundColor(0xFF0B0B0D.toInt()); setPadding(dp(4), dp(3), dp(4), dp(3)) }
         root.addView(deck(0), tall(0, 1f))
         root.addView(centre(), tall(0, 0.85f))
@@ -116,6 +133,8 @@ class MainActivity : Activity() {
             plays[d]?.text = if (Native.playing(d)) "❚❚" else "▶"
             syncs[d]?.background = shape(if (synced[d]) accent[d] else 0xFF2A2A30.toInt())
         }
+        automix.step()
+        autoPad?.background = shape(if (automix.on) 0xFF1D9E75.toInt() else 0xFF2A2A30.toInt())
         handler.postDelayed({ tick() }, 100)
     }
 
@@ -179,18 +198,19 @@ class MainActivity : Activity() {
 
     private fun centre(): LinearLayout {
         val root = column().apply { setPadding(dp(6), 0, dp(6), 0) }
-        val panels = listOf(mixer(), pages { d, p -> cues(d, p) }, pages { d, p -> loops(d, p) }, pages { d, p -> effects(d, p) })
+        val panels = listOf(mixer(), pages { d, p -> cues(d, p) }, pages { d, p -> loops(d, p) }, pages { d, p -> effects(d, p) }, samplerPanel(this))
         val tabs = line()
         fun select(n: Int) {
             panels.forEachIndexed { i, v -> v.visibility = if (i == n) View.VISIBLE else View.GONE }
-            for (i in 0..3) tabs.getChildAt(i).alpha = if (i == n) 1f else 0.45f
+            for (i in 0..4) tabs.getChildAt(i).alpha = if (i == n) 1f else 0.45f
         }
-        listOf("MIX", "CUES", "LOOPS", "FX").forEachIndexed { i, n ->
-            tabs.addView(pad(n) { select(i) }, tall(0, 1f).apply { setMargins(dp(1), 0, dp(1), 0) }) }
+        listOf("MIX", "CUES", "LOOPS", "FX", "PADS").forEachIndexed { i, n ->
+            tabs.addView(pad(n) { select(i) }.apply { textSize = 9f }, tall(0, 1f).apply { setMargins(dp(1), 0, dp(1), 0) }) }
         tabs.addView(pad("⚙") { delayDialog() }, tall(dp(26)))
+        autoPad = pad("AUTO") { automix.show() }.also { tabs.addView(it, tall(dp(36))) }
         root.addView(tabs, wide(dp(30)))
         panels.forEach { root.addView(it, wide(0, 1f)) }
-        root.addView(Fader(this, false, 0.5f, Color.WHITE) { Native.set(0, 9, it) },
+        root.addView(Fader(this, false, 0.5f, Color.WHITE) { Native.set(0, 9, it) }.also { xfader = it },
             LinearLayout.LayoutParams(dp(170), dp(44)).apply { gravity = Gravity.CENTER_HORIZONTAL })
         select(0)
         return root
@@ -247,12 +267,25 @@ class MainActivity : Activity() {
     }
 
     private fun delayDialog() {
-        val bar = SeekBar(this).apply { max = 1000; progress = Native.delayMs }
-        android.app.AlertDialog.Builder(this).setTitle("Visual delay, 0 to 1000 ms").setView(bar)
-            .setPositiveButton("Save") { _, _ ->
-                Native.delayMs = bar.progress
-                getSharedPreferences("settings", MODE_PRIVATE).edit().putInt("delay", bar.progress).apply()
-            }.show()
+        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        val box = column().apply { setPadding(dp(20), dp(8), dp(20), 0) }
+        fun setting(name: (Int) -> String, top: Int, now: Int, onSet: (Int) -> Unit) {
+            val label = text(name(now), 13f)
+            box.addView(label)
+            box.addView(SeekBar(this).apply {
+                max = top; progress = now
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: SeekBar, p: Int, user: Boolean) { label.text = name(p); onSet(p) }
+                    override fun onStartTrackingTouch(s: SeekBar) {}
+                    override fun onStopTrackingTouch(s: SeekBar) {}
+                })
+            })
+        }
+        setting({ "Volume ${100 + it}%" }, 200, prefs.getInt("boost", 0)) {
+            Native.set(0, 29, 1f + it / 100f); prefs.edit().putInt("boost", it).apply() }
+        setting({ "Visual delay $it ms" }, 1000, Native.delayMs) {
+            Native.delayMs = it; prefs.edit().putInt("delay", it).apply() }
+        android.app.AlertDialog.Builder(this).setTitle("Settings").setView(box).setPositiveButton("Done", null).show()
     }
 
     override fun onActivityResult(d: Int, result: Int, data: Intent?) {

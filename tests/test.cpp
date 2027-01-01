@@ -57,5 +57,8 @@ int main() {
     double lo = 9, hi = 0; for (size_t a = 48000; a + 9600 < all.size(); a += 9600) { double e = 0; for (size_t k = a; k < a + 9600; k++) e += all[k]*all[k]; e = std::sqrt(e/9600); lo = std::min(lo, e); hi = std::max(hi, e); }
     double peak = 0; for (float v : all) peak = std::max(peak, (double)std::fabs(v));
     printf("key lock level wobble %.2f dB, centre-fader peak %.2f (source %.2f)\n", 20*std::log10(hi/lo), peak, 16000/32768.0); }
+  { Engine s; s.deck[0].load(clicks(120, 0)); bool ok = s.grab(0, 0); s.pads.copy(0, 1, 12); std::vector<float> o(960);
+    auto len = [&](int i) { s.pads.pad[i].hit = true; int n = 0; do { s.render(o.data(), 480, 48000); n++; } while (s.pads.pad[i].pos >= 0 && n < 1000); return n*10; };
+    printf("pad grab %d: %d ms, one octave up %d ms\n", ok, len(0), len(1)); }
   printf("low kill at 60 Hz: %.1f dB\n", 20*std::log10(tone(60,0)/tone(60,1)));
 }

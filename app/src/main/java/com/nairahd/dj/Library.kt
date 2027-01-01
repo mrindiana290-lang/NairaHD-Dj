@@ -82,6 +82,13 @@ object Library {
             if (android.os.Build.VERSION.SDK_INT >= 33) a.requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 50)
             AnalyseService.add(a, shown.map { it.uri })
             Toast.makeText(a, "Analysing ${shown.size} listed songs. You can keep mixing.", Toast.LENGTH_LONG).show() } })
+        top.addView(Button(a).apply { text = "AUTOMIX"; setOnClickListener {
+            val d = (0..1).firstOrNull { Native.playing(it) }
+            val from = if (d == null) 0f else (Native.grid(d)[0] * Native.rate(d)).toFloat()
+            val items = shown.filter { Queue.bpm(a, it.uri) > 0 }.map { Item(it.uri, it.title.replace('\n', ' ')) }
+            Queue.set(a, Queue.sorted(a, items, from))
+            Toast.makeText(a, "${items.size} analysed songs queued. Tap AUTO to start.", Toast.LENGTH_LONG).show()
+            dialog.dismiss() } })
         top.addView(Button(a).apply { text = "FILES"; setOnClickListener { dialog.dismiss(); browse() } })
         top.addView(Button(a).apply { text = "✕"; setOnClickListener { dialog.dismiss() } })
         val lists = LinearLayout(a)
@@ -104,7 +111,8 @@ object Library {
             val uri = shown[i].uri
             val keys = listOf("favourites", "playlist")
             val names = keys.map { (if (uri in saved(it)) "Remove from " else "Add to ") + it }
-            android.app.AlertDialog.Builder(a).setItems(names.toTypedArray()) { _, k ->
+            android.app.AlertDialog.Builder(a).setItems((names + "Add to Automix").toTypedArray()) { _, k ->
+                if (k == 2) { Queue.add(a, uri, shown[i].title); return@setItems }
                 val old = saved(keys[k])
                 save(keys[k], if (uri in old) old - uri else old + uri)
                 refresh()

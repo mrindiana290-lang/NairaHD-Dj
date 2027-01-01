@@ -6,6 +6,7 @@
 #include <mutex>
 #include <vector>
 #include "fx.h"
+#include "pads.h"
 constexpr double PI = 3.14159265358979323846;
 
 struct Track { std::vector<int16_t> pcm; int sr = 48000; double bpm = 0, first = 0, down = 0, start = 0;
@@ -167,7 +168,15 @@ struct Deck {
 };
 
 struct Engine {
-  Deck deck[2]; std::atomic<float> xfade{0.5f}; float limit = 1;
+  Deck deck[2]; std::atomic<float> xfade{0.5f}; float limit = 1; std::atomic<float> master{1}; Pads pads;
+  // Copy the active loop, or one beat from here, into a pad (10 s at most).
+  bool grab(int i, int d) {
+    Deck& k = deck[d]; std::lock_guard<std::mutex> l(k.writeLock);
+    const Track& t = k.track; double a = k.loopA, b = k.loopB;
+    if (a < 0) { a = k.pos; b = a + (k.beatLen() > 0 ? k.beatLen() : t.sr*0.5); }
+    const size_t from = (size_t)std::max(0.0, a), to = std::min({(size_t)b, t.frames(), from + (size_t)t.sr*10});
+    if (to <= from + 200) return false;
+    pads.set(i, std::vector<int16_t>(t.pcm.begin() + from*2, t.pcm.begin() + to*2), t.sr, 0); return true; }
   // SYNC stays on: follows the other deck's tempo, lines up bars on start, then holds the beat.
   void applySync(int i) {
     Deck &me = deck[i], &m = deck[1-i];
@@ -197,7 +206,10 @@ struct Engine {
     float x = xfade;
     deck[0].render(out, frames, sr, std::min(1.f, 2*(1 - x)));
     deck[1].render(out, frames, sr, std::min(1.f, 2*x));
+    pads.render(out, frames, sr);
+    const float boost = master;
     for (int i = 0; i < frames; i++) {
+      out[i*2] *= boost; out[i*2+1] *= boost;
       float l = out[i*2], r = out[i*2+1], peak = std::max(std::fabs(l), std::fabs(r));
       float need = peak > 0.98f ? 0.98f/peak : 1.f;
       limit = need < limit ? need : limit + (need - limit)/(0.2f*sr);

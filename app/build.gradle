@@ -3,7 +3,7 @@ android {
   namespace "com.nairahd.dj"
   compileSdk 34
   defaultConfig {
-    applicationId "com.nairahd.dj"; minSdk 26; targetSdk 34; versionCode 12; versionName "0.12.0"
+    applicationId "com.nairahd.dj"; minSdk 26; targetSdk 34; versionCode 14; versionName "0.14.0"
     externalNativeBuild { cmake { arguments "-DANDROID_STL=c++_shared" } }
   }
   // Fixed test key, so each new build installs over the last and keeps its data.

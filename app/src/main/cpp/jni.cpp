@@ -50,6 +50,7 @@ FN(void, set)(JNIEnv*, jobject, jint d, jint p, jfloat v) {
     case 3: k.low = v; break; case 4: k.mid = v; break; case 5: k.high = v; break; case 6: k.filter = v; break;
     case 7: k.sync = v > 0; k.aligned = false; if (v > 0) engine.deck[1-d].sync = false; break;
     case 26: { std::lock_guard<std::mutex> l(k.lock); k.track.first += (double)v*k.track.sr; k.track.down += (double)v*k.track.sr; } break;
+    case 29: engine.master = v; break;
     case 27: k.shift = k.shift + v; break; case 28: k.pattern = (int)v; break;
     case 23: k.sync = false; k.glide = true; break; case 24: k.sync = false; k.glide = false; k.rate = 1; break;
     case 25: { std::lock_guard<std::mutex> l(k.lock); if (k.beatLen() > 0) k.track.down = k.track.start = k.pos; } break; case 8: k.seek = v; break; case 9: engine.xfade = v; break; case 10: k.loop(v); break; case 11: k.echo = v; break;
@@ -76,3 +77,10 @@ FN(jdoubleArray, grid)(JNIEnv* env, jobject, jint d) { Track& t = engine.deck[d]
   double v[5] = { t.bpm, t.down/t.sr, (double)t.frames()/t.sr, t.first/t.sr, t.start/t.sr };
   jdoubleArray a = env->NewDoubleArray(5); env->SetDoubleArrayRegion(a, 0, 5, v); return a; }
 FN(void, copy)(JNIEnv*, jobject, jint from, jint to) { Track t = engine.deck[from].track; engine.deck[to].load(std::move(t)); }
+FN(jboolean, grabPad)(JNIEnv*, jobject, jint i, jint d) { return engine.grab(i, d); }
+FN(void, hitPad)(JNIEnv*, jobject, jint i) { engine.pads.pad[i].hit = true; }
+FN(void, tunePad)(JNIEnv*, jobject, jint i, jint semi) { engine.pads.pad[i].semi = semi; }
+FN(void, copyPad)(JNIEnv*, jobject, jint from, jint to, jint semi) { engine.pads.copy(from, to, semi); }
+FN(void, clearPad)(JNIEnv*, jobject, jint i) { engine.pads.set(i, {}, 48000, 0); }
+FN(void, savePad)(JNIEnv* env, jobject, jint i, jstring p) { const char* c = env->GetStringUTFChars(p, nullptr); engine.pads.save(i, c); env->ReleaseStringUTFChars(p, c); }
+FN(jint, restorePad)(JNIEnv* env, jobject, jint i, jstring p) { const char* c = env->GetStringUTFChars(p, nullptr); int r = engine.pads.restore(i, c); env->ReleaseStringUTFChars(p, c); return r; }
