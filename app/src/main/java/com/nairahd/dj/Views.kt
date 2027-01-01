@@ -7,6 +7,33 @@ import android.view.View
 import kotlin.math.*
 
 private fun brush() = Paint(Paint.ANTI_ALIAS_FLAG)
+
+object Marks {
+    val hot = Array(2) { FloatArray(8) { -1f } } // frames
+    val cue = FloatArray(2)
+    val colors = intArrayOf(0xFFE5484D.toInt(), 0xFFF76B15.toInt(), 0xFFE2B808.toInt(), 0xFF30A46C.toInt(),
+        0xFF12A594.toInt(), 0xFF3E63DD.toInt(), 0xFF8E4EC6.toInt(), 0xFFD6409F.toInt())
+
+    /** Loop, hot cues, CUE and SET 1 drawn over a waveform. x maps seconds to pixels. */
+    fun draw(c: Canvas, p: Paint, d: Int, height: Float, x: (Double) -> Float) {
+        val g = Native.grid(d)
+        if (g[2] <= 0) return
+        val sr = Native.length(d) / g[2]
+        val loop = Native.loopRange(d)
+        p.style = Paint.Style.FILL
+        if (loop[0] >= 0) { p.color = 0x5530E070; c.drawRect(x(loop[0] / sr), 0f, x(loop[1] / sr), height, p) }
+        val size = height * 0.42f
+        fun flag(sec: Double, color: Int, name: String, low: Boolean) {
+            val at = x(sec); val top = if (low) height - size else 0f
+            p.color = color; c.drawRect(at - 1.5f, 0f, at + 1.5f, height, p)
+            c.drawRect(at, top, at + size, top + size, p)
+            p.color = Color.WHITE; p.textSize = size * 0.8f; c.drawText(name, at + size * 0.25f, top + size * 0.8f, p)
+        }
+        if (g[4] > 0) flag(g[4], 0xFFB000B0.toInt(), "S", true)
+        if (cue[d] > 0) flag(cue[d] / sr, 0xFF8A6D00.toInt(), "C", true)
+        for (i in 0..7) if (hot[d][i] >= 0) flag(hot[d][i] / sr, colors[i], "${i + 1}", false)
+    }
+}
 private fun View.grab() = parent.requestDisallowInterceptTouchEvent(true)
 
 /** Drag up or down; double-tap returns to the start value. */
@@ -23,7 +50,7 @@ class Knob(c: Context, private val name: String, private val start: Float, priva
         p.color = color; p.strokeWidth = r * 0.16f
         val a = Math.toRadians(135 + v * 270.0)
         c.drawLine(cx, cy, cx + (r * cos(a)).toFloat(), cy + (r * sin(a)).toFloat(), p)
-        p.color = Color.LTGRAY; p.textAlign = Paint.Align.CENTER; p.textSize = height * 0.2f
+        p.color = Color.LTGRAY; p.textAlign = Paint.Align.CENTER; p.textSize = minOf(height * 0.2f, width * 0.17f, 11f * resources.displayMetrics.density)
         c.drawText(name, cx, height - 4f, p)
     }
     private fun set(x: Float) { v = x.coerceIn(0f, 1f); change(v); invalidate() }
@@ -85,8 +112,9 @@ class Wave(c: Context, private val d: Int, private val color: Int) : View(c) {
             p.color = Color.WHITE
             val x = (Native.shown(d) / length).toFloat() * width
             c.drawRect(x - 2, 0f, x + 2, height.toFloat(), p)
+            Marks.draw(c, p, d, height.toFloat()) { s -> (s / Native.grid(d)[2] * width).toFloat() }
             val at = Native.position(d); val t = Native.seconds(d)
-            if (at > 0 && t > 0) { p.textSize = height * 0.35f; c.drawText("-" + clock(length * t / at - t), 6f, height * 0.38f, p) }
+            if (at > 0 && t > 0) { p.color = Color.WHITE; p.textSize = height * 0.35f; c.drawText("-" + clock(length * t / at - t), 6f, height * 0.38f, p) }
         }
         postInvalidateDelayed(33)
     }
@@ -183,6 +211,7 @@ class Scroll(c: Context, private val d: Int, private val color: Int) : View(c) {
                 k++
             }
         }
+        Marks.draw(c, p, d, height.toFloat()) { x(it) }
         p.color = Color.RED
         c.drawRect(width / 2f - 2, 0f, width / 2f + 2, height.toFloat(), p)
     }

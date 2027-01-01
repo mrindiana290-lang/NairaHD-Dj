@@ -60,5 +60,7 @@ int main() {
   { Engine s; s.deck[0].load(clicks(120, 0)); bool ok = s.grab(0, 0); s.pads.copy(0, 1, 12); std::vector<float> o(960);
     auto len = [&](int i) { s.pads.pad[i].hit = true; int n = 0; do { s.render(o.data(), 480, 48000); n++; } while (s.pads.pad[i].pos >= 0 && n < 1000); return n*10; };
     printf("pad grab %d: %d ms, one octave up %d ms\n", ok, len(0), len(1)); }
+  { Track t; t.sr = 48000; t.bpm = 120; t.pcm.assign(48000*2*100, 0); for (size_t i = 48000*4; i < t.frames(); i++) { double amp = i < 48000*76 ? 9000 : 2000; t.pcm[i*2] = (int16_t)(amp*std::sin(i*0.05)); }
+    double in, outro; sections(t, in, outro); printf("sound starts %.0f s (4), winds down %.0f s (76)\n", in, outro); }
   printf("low kill at 60 Hz: %.1f dB\n", 20*std::log10(tone(60,0)/tone(60,1)));
 }

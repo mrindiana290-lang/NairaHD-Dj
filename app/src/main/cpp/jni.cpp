@@ -84,3 +84,8 @@ FN(void, copyPad)(JNIEnv*, jobject, jint from, jint to, jint semi) { engine.pads
 FN(void, clearPad)(JNIEnv*, jobject, jint i) { engine.pads.set(i, {}, 48000, 0); }
 FN(void, savePad)(JNIEnv* env, jobject, jint i, jstring p) { const char* c = env->GetStringUTFChars(p, nullptr); engine.pads.save(i, c); env->ReleaseStringUTFChars(p, c); }
 FN(jint, restorePad)(JNIEnv* env, jobject, jint i, jstring p) { const char* c = env->GetStringUTFChars(p, nullptr); int r = engine.pads.restore(i, c); env->ReleaseStringUTFChars(p, c); return r; }
+FN(jdoubleArray, loopRange)(JNIEnv* env, jobject, jint d) { Deck& k = engine.deck[d]; double v[2] = { k.loopA, k.loopB };
+  jdoubleArray a = env->NewDoubleArray(2); env->SetDoubleArrayRegion(a, 0, 2, v); return a; }
+FN(jdoubleArray, sections)(JNIEnv* env, jobject, jint d) { Deck& k = engine.deck[d]; double v[2];
+  { std::lock_guard<std::mutex> l(k.writeLock); sections(k.track, v[0], v[1]); }
+  jdoubleArray a = env->NewDoubleArray(2); env->SetDoubleArrayRegion(a, 0, 2, v); return a; }

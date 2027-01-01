@@ -35,6 +35,8 @@ object Native {
     external fun length(d: Int): Double
     external fun seconds(d: Int): Double
     external fun unload(d: Int)
+    external fun sections(d: Int): DoubleArray
+    external fun loopRange(d: Int): DoubleArray
     external fun grabPad(i: Int, d: Int): Boolean
     external fun hitPad(i: Int)
     external fun tunePad(i: Int, semi: Int)
@@ -56,7 +58,7 @@ class MainActivity : Activity() {
     private var xfader: Fader? = null
     private val automix by lazy { Automix(this,
         { d, uri, name -> load(d, Uri.parse(uri), name) },
-        { d, uri -> current[d] == uri && !loading[d] && Native.length(d) > 0 },
+        { d, uri -> (uri.isEmpty() || current[d] == uri) && !loading[d] && Native.length(d) > 0 },
         { x -> xfader?.v = x; Native.set(0, 9, x) },
         { d, on ->
             synced[d] = on; if (on) synced[1 - d] = false
@@ -71,8 +73,9 @@ class MainActivity : Activity() {
     private val loading = BooleanArray(2)
     private val bpm = DoubleArray(2)
     private val synced = BooleanArray(2)
-    private val cue = FloatArray(2)
-    private val hot = Array(2) { FloatArray(8) { -1f } }
+    private val cue = Marks.cue
+    private val watch = mutableListOf<() -> Unit>() // keeps button lights current
+    private val hot = Marks.hot
     private val accent = intArrayOf(0xFF00C8FF.toInt(), 0xFFFF9600.toInt())
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
 
@@ -86,7 +89,12 @@ class MainActivity : Activity() {
     private fun shape(color: Int) = android.graphics.drawable.GradientDrawable().apply {
         setColor(color); cornerRadius = dp(5).toFloat() }
     private fun pad(s: String, tap: (TextView) -> Unit) = text(s, 11f).apply {
-        background = shape(0xFF2A2A30.toInt()); setOnClickListener { tap(this) } }
+        background = shape(0xFF2A2A30.toInt()); setOnClickListener { tap(this) }
+        setOnTouchListener { v, e -> // every button visibly presses in
+            val down = e.actionMasked == android.view.MotionEvent.ACTION_DOWN
+            if (down) v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+            if (e.actionMasked != android.view.MotionEvent.ACTION_MOVE) { v.scaleX = if (down) 0.9f else 1f; v.scaleY = v.scaleX }
+            false } }
     private fun row(parent: LinearLayout, items: List<View>, weight: Float = 1f) {
         val l = line()
         items.forEach { l.addView(it, tall(0, 1f).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }) }
@@ -134,6 +142,7 @@ class MainActivity : Activity() {
             syncs[d]?.background = shape(if (synced[d]) accent[d] else 0xFF2A2A30.toInt())
         }
         automix.step()
+        watch.forEach { it() }
         autoPad?.background = shape(if (automix.on) 0xFF1D9E75.toInt() else 0xFF2A2A30.toInt())
         handler.postDelayed({ tick() }, 100)
     }
@@ -210,8 +219,17 @@ class MainActivity : Activity() {
         autoPad = pad("AUTO") { automix.show() }.also { tabs.addView(it, tall(dp(36))) }
         root.addView(tabs, wide(dp(30)))
         panels.forEach { root.addView(it, wide(0, 1f)) }
-        root.addView(Fader(this, false, 0.5f, Color.WHITE) { Native.set(0, 9, it) }.also { xfader = it },
-            LinearLayout.LayoutParams(dp(170), dp(44)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        val bottom = line().apply { gravity = Gravity.CENTER }
+        val mix = pad("⇆ MIX") { automix.mixNow()?.let { toast(it) } }
+        mix.setOnLongClickListener {
+            android.app.AlertDialog.Builder(this).setTitle("Mix style")
+                .setItems(STYLES) { _, i -> automix.mixNow(i)?.let { toast(it) } }.show()
+            true }
+        watch.add { mix.background = shape(if (automix.busy) 0xFF1D9E75.toInt() else 0xFF6A45C8.toInt()) }
+        bottom.addView(mix, LinearLayout.LayoutParams(dp(54), dp(40)))
+        bottom.addView(Fader(this, false, 0.5f, Color.WHITE) { Native.set(0, 9, it) }.also { xfader = it },
+            LinearLayout.LayoutParams(dp(150), dp(44)).apply { leftMargin = dp(8) })
+        root.addView(bottom, wide(dp(46)))
         select(0)
         return root
     }
@@ -237,13 +255,21 @@ class MainActivity : Activity() {
     private fun cues(d: Int, p: LinearLayout) {
         for (r in 0..3) row(p, listOf(r * 2, r * 2 + 1).map { i -> pad("CUE ${i + 1}") {
             if (hot[d][i] < 0) hot[d][i] = Native.position(d).toFloat() else Native.set(d, 8, hot[d][i])
-        }.apply { setOnLongClickListener { hot[d][i] = -1f; true } } })
+        }.apply {
+            setOnLongClickListener { hot[d][i] = -1f; true }
+            val button = this
+            watch.add { button.background = shape(if (hot[d][i] >= 0) Marks.colors[i] else 0xFF2A2A30.toInt()) } } })
     }
 
     private fun loops(d: Int, p: LinearLayout) {
         val set = { id: Int, v: Float -> Native.set(d, id, v) }
-        row(p, listOf(pad("1") { set(10, 1f) }, pad("4") { set(10, 4f) }))
-        row(p, listOf(pad("8") { set(10, 8f) }, pad("16") { set(10, 16f) }))
+        for (pair in listOf(listOf(1, 4), listOf(8, 16))) row(p, pair.map { n ->
+            val button = pad("$n") { set(10, n.toFloat()) }
+            watch.add {
+                val loop = Native.loopRange(d); val g = Native.grid(d)
+                val size = if (loop[0] >= 0 && g[0] > 0 && g[2] > 0) (loop[1] - loop[0]) / (Native.length(d) / g[2] * 60 / g[0]) else 0.0
+                button.background = shape(if (Math.abs(size - n) < 0.1) 0xFF1D9E75.toInt() else 0xFF2A2A30.toInt()) }
+            button })
         row(p, listOf(pad("IN") { set(20, 0f) }, pad("OUT") { set(21, 0f) }))
         row(p, listOf(pad("½") { set(22, 0.5f) }, pad("2×") { set(22, 2f) }))
         row(p, listOf(pad("EXIT") { set(10, 0f) }))
@@ -261,6 +287,7 @@ class MainActivity : Activity() {
             Native.set(d, 16, on.toFloat())
             pads.forEachIndexed { j, v -> v.background = shape(if (on == j + 1) accent[d] else 0xFF2A2A30.toInt()) }
         }) }
+        pads.forEach { it.textSize = 9f; it.maxLines = 1 }
         for (i in 0..2) row(p, listOf(pads[i * 2], pads[i * 2 + 1]))
         row(p, listOf(Knob(this, "AMOUNT", 0.5f, accent[d]) { Native.set(d, 17, it) },
             Knob(this, "ECHO", 0f, accent[d]) { Native.set(d, 11, it * 0.8f) }), 1.6f)

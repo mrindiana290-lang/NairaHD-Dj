@@ -44,6 +44,22 @@ inline void analyse(Track& t) {
   t.down = t.first + (std::max_element(sum, sum+4) - sum)*beat;
 }
 
+// Where sound begins and where the last full-energy bar ends, in seconds, on bar lines.
+inline void sections(const Track& t, double& intro, double& outro) {
+  const double total = (double)t.frames()/t.sr; intro = 0; outro = total;
+  const double bar = t.bpm > 0 ? 240/t.bpm : 2, first = t.bpm > 0 ? std::fmod((double)t.down/t.sr, bar) : 0;
+  std::vector<double> level;
+  for (double at = first; at + bar <= total; at += bar) {
+    size_t a = (size_t)(at*t.sr), b = std::min(t.frames(), (size_t)((at+bar)*t.sr)); double sum = 0; int n = 0;
+    for (size_t i = a; i < b; i += 8, n++) { double v = t.pcm[i*2]/32768.0; sum += v*v; }
+    level.push_back(std::sqrt(sum/std::max(n, 1))); }
+  if (level.size() < 8) return;
+  std::vector<double> sorted(level); std::sort(sorted.begin(), sorted.end());
+  const double typical = sorted[sorted.size()/2];
+  for (size_t i = 0; i < level.size(); i++) if (level[i] > 0.08*typical) { intro = first + i*bar; break; }
+  for (size_t i = level.size(); i-- > 0;) if (level[i] > 0.75*typical) { outro = first + (i+1)*bar; break; }
+}
+
 struct Deck {
   Track track; std::mutex lock, writeLock; int gen = 0; // writeLock: loader threads only
   std::atomic<bool> playing{false}, sync{false};
